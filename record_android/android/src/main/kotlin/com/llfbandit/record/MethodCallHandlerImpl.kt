@@ -33,6 +33,10 @@ class MethodCallHandlerImpl(
       "isEncoderSupported" -> { isEncoderSupported(call, result); return }
     }
 
+    if (recorders[recorderId]?.closing == true) {
+      result.error("record", "Recorder is closing.", null)
+      return
+    }
     if (call.method == "create") {
       createRecorder(recorderId, result)
       return
@@ -49,8 +53,16 @@ class MethodCallHandlerImpl(
 
     val mainResult = MainThreadResult(result)
     when (call.method) {
-      "start" -> recorder.startRecordingToFile(RecordConfig.fromMap(call, appContext), mainResult)
-      "startStream" -> recorder.startRecordingToStream(RecordConfig.fromMap(call, appContext), mainResult)
+      "start", "startStream" -> {
+        val config = try {
+          RecordConfig.fromMap(call, appContext)
+        } catch (error: RuntimeException) {
+          result.error("record", error.message ?: "Invalid recorder configuration.", null)
+          return
+        }
+        if (call.method == "start") recorder.startRecordingToFile(config, mainResult)
+        else recorder.startRecordingToStream(config, mainResult)
+      }
       "stop" -> recorder.stop(mainResult)
       "pause" -> recorder.pause(mainResult)
       "resume" -> recorder.resume(mainResult)
@@ -58,7 +70,7 @@ class MethodCallHandlerImpl(
       "isRecording" -> recorder.isRecording(mainResult)
       "cancel" -> recorder.cancel(mainResult)
       "getAmplitude" -> recorder.getAmplitude(mainResult)
-      "dispose" -> disposeRecorder(recorder, recorderId, mainResult)
+      "dispose" -> disposeRecorder(recorder, recorderId, result)
       else -> result.notImplemented()
     }
   }
@@ -68,18 +80,31 @@ class MethodCallHandlerImpl(
     for ((recorderId, recorder) in HashMap(recorders)) {
       disposeRecorder(recorder, recorderId, null)
     }
-    recorders.clear()
   }
 
   // Marshals Result callbacks back to the platform thread Flutter requires.
   private class MainThreadResult(
-    private val delegate: MethodChannel.Result
+    private val delegate: MethodChannel.Result?,
+    private val onSettled: (() -> Unit)? = null,
   ) : MethodChannel.Result {
-    override fun success(result: Any?) { MainThread.post { delegate.success(result) } }
-    override fun error(code: String, message: String?, details: Any?) {
-      MainThread.post { delegate.error(code, message, details) }
+    override fun success(result: Any?) {
+      MainThread.post {
+        onSettled?.invoke()
+        delegate?.success(result)
+      }
     }
-    override fun notImplemented() { MainThread.post { delegate.notImplemented() } }
+    override fun error(code: String, message: String?, details: Any?) {
+      MainThread.post {
+        onSettled?.invoke()
+        delegate?.error(code, message, details)
+      }
+    }
+    override fun notImplemented() {
+      MainThread.post {
+        onSettled?.invoke()
+        delegate?.notImplemented()
+      }
+    }
   }
 
   private fun createRecorder(recorderId: String, result: MethodChannel.Result) {
@@ -97,8 +122,10 @@ class MethodCallHandlerImpl(
   }
 
   private fun disposeRecorder(recorder: RecorderWrapper, recorderId: String, result: MethodChannel.Result?) {
-    recorder.dispose(result)
-    recorders.remove(recorderId)
+    if (recorder.closing) return
+    recorder.dispose(MainThreadResult(result) {
+      if (recorders[recorderId] === recorder) recorders.remove(recorderId)
+    })
   }
 
   private fun hasPermission(call: MethodCall, result: MethodChannel.Result) {

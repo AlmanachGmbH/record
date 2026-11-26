@@ -9,6 +9,7 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Handler
+import com.llfbandit.record.record.model.TakeFault
 
 /** The input devices Android can record from. */
 object InputDevices {
@@ -40,7 +41,14 @@ object InputDevices {
         onRemoved(filterSources(removedDevices.asList()).map { it.id })
       }
     }
-    audioManager.registerAudioDeviceCallback(callback, handler)
+    try {
+      audioManager.registerAudioDeviceCallback(callback, handler)
+    } catch (error: Exception) {
+      val outcome = TakeFault()
+      outcome.attempt("removal.register", false) { throw error }
+      outcome.attempt("removal.rollback") { audioManager.unregisterAudioDeviceCallback(callback) }
+      throw outcome
+    }
     return AutoCloseable { audioManager.unregisterAudioDeviceCallback(callback) }
   }
 

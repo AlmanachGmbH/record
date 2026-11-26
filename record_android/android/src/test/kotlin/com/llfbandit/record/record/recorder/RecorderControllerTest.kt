@@ -1,6 +1,19 @@
 package com.llfbandit.record.record.recorder
 
 import android.media.AudioDeviceInfo
+import android.content.Context
+import android.media.AudioManager
+import android.media.AudioDeviceCallback
+import android.os.Handler
+import android.os.Looper
+import androidx.test.core.app.ApplicationProvider
+import com.llfbandit.record.record.model.TakeFault
+import com.llfbandit.record.record.recorder.engine.*
+import com.llfbandit.record.record.util.InputDevices
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
+import org.robolectric.annotation.Config
+import java.io.File
 import com.llfbandit.record.record.audio_manager.AudioEnvironment
 import com.llfbandit.record.record.audio_manager.EnvironmentEvent
 import com.llfbandit.record.record.model.AudioInterruption
@@ -43,6 +56,172 @@ class RecorderControllerTest {
   private fun cancel() = controller.cancel()
 
   private fun dispose() = controller.dispose()
+
+  @Test
+  fun `a revoked prepare settles start once and a late callback cannot start the take`() {
+    val cfg = managedConfig(File.createTempFile("managed-pending", ".m4a"))
+    val done = DoneProbe()
+    env.deferPrepare = true
+    controller.start(cfg, done.done)
+    assertEquals(0, done.calls)
+    assertNull(controller.cancel())
+    val fault = done.error as TakeFault
+    assertEquals("start.revoked", fault.primary.phase)
+    assertFalse(fault.primary.exclusive)
+    env.completePrepare()
+    controller.dispose()
+    assertSame(fault, assertThrows(TakeFault::class.java) { controller.stop() })
+    assertEquals(1, done.calls)
+    assertEquals(listOf("stop"), engine.calls)
+    assertEquals(listOf("prepare", "release", "dispose"), env.calls)
+    assertTrue(sink.stops.isEmpty())
+    assertThrows(TakeFault::class.java) { controller.start(cfg) {} }
+  }
+
+  @Test
+  fun `partial acquisitions and autonomous errors retain first safety cause through disposal`() {
+    for (mode in listOf("factory", "prepare", "start", "autonomous", "content")) {
+      val fixture = FakeAudioEnvironment()
+      val e = FakeCaptureEngine()
+      val output = CapturingSink()
+      val cfg = managedConfig(File.createTempFile("managed-errors", ".m4a"))
+      val original = IllegalStateException(mode)
+      val release = SecurityException("restore")
+      val later = IllegalArgumentException("dispose")
+      val c = RecorderController(fixture, {
+        if (mode == "factory") throw original
+        e.apply { config = cfg }
+      }, output)
+      if (mode == "prepare") fixture.prepareError = original
+      if (mode == "start" || mode == "content") e.startError = original
+      if (mode != "content") { fixture.releaseError = release; fixture.disposeError = later }
+      val done = DoneProbe()
+      c.start(cfg, done.done)
+      if (mode == "autonomous") c.onCaptureFailure(e, original)
+      val evidence = assertThrows(TakeFault::class.java) { c.stop() }
+      assertSame(original, evidence.failures.first().error)
+      assertEquals(if (mode == "content") 1 else 3, evidence.failures.size)
+      assertEquals(mode != "content", evidence.primary.exclusive)
+      if (mode != "content") {
+        assertSame(if (mode == "factory") original else release, evidence.primary.error)
+        assertSame(later, evidence.failures.last().error)
+        assertSame(evidence, assertThrows(TakeFault::class.java) { c.cancel() })
+        assertSame(evidence, assertThrows(TakeFault::class.java) { c.dispose() })
+      } else {
+        assertNull(c.cancel())
+        c.dispose()
+      }
+      assertEquals(1, done.calls)
+      if (mode == "autonomous") assertNull(done.error) else assertSame(evidence, done.error)
+      assertEquals(if (mode == "autonomous") 1 else 0, output.stops.size)
+      assertEquals(listOf(evidence), output.errors)
+      assertEquals(if (mode == "factory") 0 else 1, e.calls.count { it == "stop" })
+      assertEquals(1, fixture.calls.count { it == "release" })
+      assertEquals(1, fixture.calls.count { it == "dispose" })
+    }
+  }
+
+  @Test
+  fun `reentrant cancel invalidates acquisition and overlapping terminal calls cannot double release`() {
+    val cfg = managedConfig(File.createTempFile("managed-reentrant", ".m4a"))
+    val done = DoneProbe()
+    lateinit var owner: RecorderController
+    owner = RecorderController(env, {
+      assertThrows(IllegalStateException::class.java) { owner.cancel() }
+      engine.apply { config = it }
+    }, sink)
+    env.onRelease = { assertThrows(IllegalStateException::class.java) { owner.stop() } }
+    owner.start(cfg, done.done)
+    assertEquals(1, done.calls)
+    assertEquals("start.revoked", (done.error as TakeFault).primary.phase)
+    assertEquals(listOf("stop"), engine.calls)
+    assertEquals(listOf("release", "dispose"), env.calls)
+    assertNull(owner.cancel())
+    owner.dispose()
+  }
+
+  @Test
+  @Config(sdk = [33], shadows = [ProbeRecord::class, ProbeCaps::class, RegistrationManager::class])
+  fun `actual callback rollback and route reader stop errors remain authoritative on the same recorder`() {
+    val ctx = ApplicationProvider.getApplicationContext<Context>()
+    val manager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val h = Handler(Looper.getMainLooper())
+    val cfg = managedConfig(File.createTempFile("managed-route", ".m4a"))
+    val mic = testAudioDevice(71)
+    for (mode in listOf("healthy-route", "rollback", "reader-stop")) {
+      ProbeRecord.reset()
+      ProbeRecord.route = mic
+      RegistrationManager.reset()
+      RegistrationManager.fault = mode == "rollback"
+      RegistrationManager.closeFault = mode == "rollback"
+      PcmCaptureEngineTest().installCodecs(true)
+      lateinit var c: RecorderController
+      c = RecorderController(FakeAudioEnvironment(), { config ->
+        PcmCaptureEngine(config, { source, event -> when (event) {
+          CaptureEvent.RouteLost -> c.onRouteLost(source)
+          is CaptureEvent.Failed -> c.onCaptureFailure(source, event.cause)
+          else -> {}
+        } }, { InputDevices.watchRemovals(ctx, h, it) }, h, { true })
+      }, CapturingSink())
+      val done = DoneProbe()
+      try {
+        c.start(cfg, done.done)
+        val stale = RegistrationManager.registered.single()
+        if (mode != "rollback") {
+          if (mode == "reader-stop") ProbeRecord.faults = setOf("stop")
+          stale.onAudioDevicesRemoved(arrayOf(mic))
+        }
+        if (mode == "healthy-route") {
+          assertTrue(c.isPaused)
+          assertNull(c.resume())
+          assertTrue(c.isRecording)
+          assertEquals(cfg.path, c.stop())
+          c.dispose()
+        } else {
+          val terminal = assertThrows(TakeFault::class.java) { c.stop() }
+          assertEquals(if (mode == "rollback") "removal.rollback" else "reader.stop", terminal.primary.phase)
+          assertTrue(terminal.primary.exclusive)
+          assertSame(terminal, assertThrows(TakeFault::class.java) { c.cancel() })
+          assertSame(terminal, assertThrows(TakeFault::class.java) { c.dispose() })
+          assertEquals(1, RegistrationManager.unregistered.size)
+          assertEquals(1, ProbeRecord.cleanup.count { it == "release" })
+        }
+        val acquisitions = ProbeRecord.created.toList()
+        stale.onAudioDevicesRemoved(arrayOf(mic))
+        assertFalse(c.isRecording)
+        assertEquals(acquisitions, ProbeRecord.created)
+        assertEquals(1, done.calls)
+      } finally {
+        RegistrationManager.closeFault = false
+        RegistrationManager.fault = false
+        RegistrationManager.registered.toList().forEach(manager::unregisterAudioDeviceCallback)
+      }
+    }
+  }
+
+  @Test
+  fun `malformed teardown evidence denies release and failed pause restore is attempted once`() {
+    for (mode in listOf("malformed", "pause")) {
+      val fixture = FakeAudioEnvironment()
+      val e = FakeCaptureEngine()
+      val cfg = managedConfig(File.createTempFile("managed-denied", ".m4a"))
+      val output = CapturingSink()
+      val c = RecorderController(fixture, { e.apply { config = it } }, output)
+      c.start(cfg) { assertNull(it) }
+      val expected = if (mode == "pause") IllegalStateException("pause restore") else TakeFault()
+      if (mode == "pause") {
+        fixture.releaseError = expected
+        assertThrows(TakeFault::class.java) { c.pause() }
+      } else e.stopError = expected
+      val terminal = assertThrows(TakeFault::class.java) { c.stop() }
+      assertSame(expected, terminal.primary.error)
+      assertTrue(terminal.primary.exclusive)
+      assertSame(terminal, assertThrows(TakeFault::class.java) { c.dispose() })
+      assertEquals(1, fixture.calls.count { it == "release" })
+      assertEquals(1, fixture.calls.count { it == "dispose" })
+      assertEquals(1, output.errors.size)
+    }
+  }
 
   // --- start ---
 
@@ -840,12 +1019,17 @@ private class FakeAudioEnvironment : AudioEnvironment {
   override var onEvent: (EnvironmentEvent) -> Unit = {}
 
   val calls = mutableListOf<String>()
+  var prepareError: Exception? = null
+  var releaseError: Exception? = null
+  var disposeError: Exception? = null
+  var onRelease: (() -> Unit)? = null
   var deferPrepare = false
   var activateError: Exception? = null
   private var pendingReady: (() -> Unit)? = null
 
   override fun prepare(config: RecordConfig, onReady: () -> Unit) {
     calls += "prepare"
+    prepareError?.let { throw it }
     if (deferPrepare) pendingReady = onReady else onReady()
   }
 
@@ -858,8 +1042,12 @@ private class FakeAudioEnvironment : AudioEnvironment {
     activateError?.let { throw it }
   }
 
-  override fun release(config: RecordConfig) { calls += "release" }
-  override fun dispose() { calls += "dispose" }
+  override fun release(config: RecordConfig) {
+    calls += "release"
+    onRelease?.invoke()
+    releaseError?.let { throw it }
+  }
+  override fun dispose() { calls += "dispose"; disposeError?.let { throw it } }
 
   // Key devices by their id at selection, because a re-plugged device gets a new id.
   val plugged = mutableMapOf<Int, AudioDeviceInfo>()

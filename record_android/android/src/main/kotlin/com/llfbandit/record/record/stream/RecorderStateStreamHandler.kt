@@ -24,6 +24,10 @@ class RecorderStateStreamHandler : EventChannel.StreamHandler {
     }
   }
 
+  internal fun sendManagedError(code: String, message: String?, details: Any?) {
+    MainThread.post { eventSink?.error(code, message, details) }
+  }
+
   fun sendStopEvent(stop: RecordStop) {
     val map = stop.toMap()
 

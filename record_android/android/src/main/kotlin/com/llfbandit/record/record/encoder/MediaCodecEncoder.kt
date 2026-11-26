@@ -7,6 +7,7 @@ import com.llfbandit.record.record.model.RecordConfig
 import com.llfbandit.record.record.container.IContainerWriter
 import com.llfbandit.record.record.container.toByteArray
 import com.llfbandit.record.record.format.Format
+import com.llfbandit.record.record.model.TakeFault
 import kotlin.math.min
 
 class MediaCodecEncoder(
@@ -44,18 +45,23 @@ class MediaCodecEncoder(
   private var pendingFormat: MediaFormat? = null
   // A failed codec can't take an end of stream, so stopEncoding() only releases it.
   private var failed = false
+  private var started = false
 
   override fun startEncoding() {
     val c = MediaCodec.createByCodecName(codecName)
+    codec = c
     try {
       c.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
       c.start()
+      started = true
       container = format.createWriter(mediaFormat, config.path, onChunk)
     } catch (e: Exception) {
-      c.release()
-      throw e
+      failed = true
+      val faults = TakeFault()
+      faults.attempt("codec.start", false) { throw e }
+      faults.attempt("codec.unwind") { stopEncoding()?.let { throw it } }
+      throw if (faults.failures.size == 1) e else faults
     }
-    codec = c
   }
 
   override fun encode(bytes: ByteArray) {
@@ -105,33 +111,28 @@ class MediaCodecEncoder(
   }
 
   override fun stopEncoding(): Exception? {
-    var error: Exception? = null
+    val faults = TakeFault()
     val c = codec
     codec = null
-
     if (c != null) {
-      try {
-        if (!failed) endStream(c)
-      } catch (e: Exception) {
-        error = e
-      }
-      try {
-        c.stop()
-      } catch (e: Exception) {
-        error = error ?: e
-      } finally {
-        c.release()
-      }
+      if (started && !failed) faults.attempt("codec.eos", false) { endStream(c) }
+      if (started) faults.attempt("codec.stop") { c.stop() }
+      faults.attempt("codec.release") { c.release() }
     }
-
-    try {
-      container?.release()
-    } catch (e: Exception) {
-      error = error ?: e
-    } finally {
-      container = null
+    faults.attempt("container.release") { container?.release() }
+    container = null
+    started = false
+    if (!config.managedFile) {
+      faults.failures.firstOrNull { it.phase == "codec.release" }?.let { throw it.error }
+      val first = faults.failures.firstOrNull() ?: return null
+      // The upstream muxer uses finally: a failed release supersedes its own failed stop.
+      val error = if (first.phase == "muxer.stop") {
+        faults.failures.firstOrNull { it.phase == "muxer.release" }?.error ?: first.error
+      } else first.error
+      if (error is Exception) return error
+      throw error
     }
-    return error
+    return faults.result
   }
 
   // Waits, unlike pump(): the file must hold every pending byte before it is finalized.
@@ -163,6 +164,7 @@ class MediaCodecEncoder(
         index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
           if (!untilEndOfStream) return
           if (++idleWaits >= MAX_IDLE_WAITS) {
+            check(!config.managedFile) { "Encoder did not confirm end of stream." }
             Log.w(TAG, "End of stream never came out; the file may miss its last frames.")
             return
           }
@@ -191,6 +193,8 @@ class MediaCodecEncoder(
         trySetupContainer()
       } else if (out != null && containerSetup) {
         container.writeSampleData(containerTrack, out, info)
+      } else {
+        check(!config.managedFile) { "Encoded sample could not be written to the managed file." }
       }
     }
     c.releaseOutputBuffer(index, false)

@@ -4,6 +4,7 @@ import android.media.AudioDeviceInfo
 import android.os.Handler
 import com.llfbandit.record.record.encoder.IEncoder
 import com.llfbandit.record.record.format.Format
+import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordConfig
 import com.llfbandit.record.record.recorder.AudioDeadObjectException
 import com.llfbandit.record.record.recorder.PCMReader
@@ -56,11 +57,9 @@ class PcmCaptureEngine(
       // Track moves, so an unplug of the device capture just left still counts as a loss.
       r.watchRoute(handler) { reader?.let { route.moved(it.routedDevice) } }
       // Only an unplug is a loss: a route change alone may be a newly plugged device.
-      unwatchRemovals = removals.watch { if (route.lost(it)) reportRouteLost() }
+      unwatchRemovals = removals.watch { if (reader === r && route.lost(it)) reportRouteLost() }
     } catch (e: Exception) {
-      // The throw already carries the cause.
-      release()
-      throw e
+      throw fail(e)
     }
 
     scheduleRead()
@@ -79,7 +78,13 @@ class PcmCaptureEngine(
     }
     paused = true
     // A running AudioRecord keeps recording, which resume would encode as if nothing happened.
-    if (!needsRebuild) r.stop()
+    if (!needsRebuild) {
+      try {
+        r.stop()
+      } catch (error: TakeFault) {
+        throw fail(error)
+      }
+    }
     return true
   }
 
@@ -107,12 +112,11 @@ class PcmCaptureEngine(
   }
 
   override fun stop(delete: Boolean): Throwable? {
-    handler.removeCallbacks(readTick)
     // The end of the take: what AudioRecord still holds and the unfinished chunk.
     val readError = readRemaining(flush = true)
     // A device gone at the very end is no failure.
-    val error = release() ?: readError?.takeUnless { it is AudioDeadObjectException }
-    if (delete) Utils.deleteFile(config.path)
+    val error = release(readError?.takeUnless { it is AudioDeadObjectException })
+    if (delete && !config.managedFile) Utils.deleteFile(config.path)
     return error
   }
 
@@ -123,6 +127,7 @@ class PcmCaptureEngine(
         r.recreate(device)
       } catch (e: Exception) {
         // Anything else (a revoked permission, a broken config) won't fix itself on a retry.
+        if (e is TakeFault || config.managedFile && e is SecurityException) throw e
         if (!hasInputDevices()) return Bound.NoInput
         throw e
       }
@@ -147,7 +152,8 @@ class PcmCaptureEngine(
   private fun startCapture(r: PcmSource): Boolean {
     val started = try {
       r.start()
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+      if (config.managedFile) throw e
       false
     }
     if (started) route.reset(r.routedDevice)
@@ -206,28 +212,35 @@ class PcmCaptureEngine(
   }
 
   private fun fail(cause: Throwable): Throwable {
-    handler.removeCallbacks(readTick)
-    release()
-    return cause
+    val error = release(cause)
+    return if (config.managedFile) error ?: cause else cause
   }
 
-  private fun release(): Throwable? {
+  private fun release(content: Throwable?): Throwable? {
+    val faults = TakeFault()
+    if (content != null) faults.attempt("capture", false) { throw content }
+    val initialFailures = faults.failures.size
+    faults.attempt("read.detach") { handler.removeCallbacks(readTick) }
     val r = reader
     val enc = encoder
     reader = null
     encoder = null
-    unwatchRemovals?.close()
+    faults.attempt("removal.detach") { unwatchRemovals?.close() }
     unwatchRemovals = null
-
-    var error: Throwable? = null
-    try {
-      r?.release()
-    } catch (e: Exception) {
-      error = e
+    val detachError = faults.failures.getOrNull(initialFailures)
+    val beforeReader = faults.failures.size
+    faults.attempt("reader.release") { r?.release() }
+    val readerError = faults.failures.getOrNull(beforeReader)
+    val beforeEncoder = faults.failures.size
+    var encoderError: Throwable? = null
+    faults.attempt("encoder.release") { encoderError = enc?.stopEncoding() }
+    val thrown = faults.failures.getOrNull(beforeEncoder)
+    if (!config.managedFile) {
+      // Preserve the upstream distinction: a thrown close fails the method; returned errors accompany STOP.
+      (detachError ?: thrown)?.let { throw it.error }
+      return readerError?.error ?: encoderError ?: content
     }
-
-    // Stopped even after a reader failure, so the file still gets its trailer.
-    val encoderError = enc?.stopEncoding()
-    return error ?: encoderError
+    encoderError?.let { error -> faults.attempt("encoder.release") { throw error } }
+    return faults.result
   }
 }

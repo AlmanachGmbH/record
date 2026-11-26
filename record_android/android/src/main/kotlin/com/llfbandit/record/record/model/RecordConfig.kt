@@ -32,6 +32,9 @@ data class RecordConfig(
   // Dart asked for a device that is not there. The take falls back to the default one.
   val deviceMissing: Boolean = false,
 ) {
+  internal val managedFile: Boolean
+    get() = (rawMap["androidConfig"] as? Map<*, *>)?.containsKey("managedFileContract") == true
+
   fun toMap(): Map<String, Any?> = rawMap + mapOf(
     "sampleRate" to sampleRate,
     "numChannels" to numChannels,
@@ -50,6 +53,20 @@ data class RecordConfig(
       val rawMap = (call.arguments as Map<*, *>).entries
         .associate { (k, v) -> k.toString() to v }
       val map = call.argument("androidConfig") as Map<*, *>?
+      if (map?.containsKey("managedFileContract") == true) {
+        val version = map["managedFileContract"]
+        val path = rawMap["path"] as? String
+        require((version == 1 || version == 1L) && call.method == "start" &&
+          !path.isNullOrBlank() && !path.contains("://") && rawMap["device"] == null &&
+          rawMap["encoder"] == "aacLc" && rawMap["sampleRate"] == 44100 &&
+          rawMap["bitRate"] == 128000 && rawMap["numChannels"] == 1 &&
+          rawMap["audioInterruption"] == AudioInterruption.NONE.ordinal &&
+          rawMap["audioRouteChange"] == AudioRouteChange.PAUSE.ordinal && rawMap["streamBufferSize"] == null &&
+          listOf("autoGain", "echoCancel", "noiseSuppress").all { rawMap[it] == false } &&
+          listOf("useLegacy", "muteAudio", "manageBluetooth", "speakerphone").all { map[it] == false } &&
+          map["audioSource"] == "mic" && map["audioManagerMode"] == "modeNormal"
+        ) { "Unsupported managed recording contract or profile." }
+      }
       val requestedDevice = call.argument<Map<String, String>>("device")
       val device = DeviceMapping.fromMap(InputDevices.list(context), requestedDevice)
 
@@ -154,4 +171,28 @@ enum class AudioRouteChange {
   FOLLOW,
   PAUSE,
   STOP
+}
+
+internal data class NativeFailure(val phase: String, val exclusive: Boolean, val error: Throwable) {
+  val details get() = mapOf("phase" to phase, "exclusive" to exclusive,
+    "class" to error.javaClass.name, "message" to error.message, "stack" to error.stackTraceToString())
+}
+
+/** Keep acquisition/content errors and release errors in observation order, with their original stacks. */
+internal class TakeFault(val path: String? = null) : Exception() {
+  val failures = mutableListOf<NativeFailure>()
+  val primary get() = failures.firstOrNull { it.exclusive } ?: failures.first()
+  val result get() = takeIf { failures.isNotEmpty() }
+  override val message get() = if (failures.isEmpty()) "Missing native failure attribution." else primary.error.message
+
+  fun attempt(phase: String, exclusive: Boolean = true, action: () -> Unit) {
+    try {
+      action()
+    } catch (fault: TakeFault) {
+      if (fault.failures.isEmpty()) failures.add(NativeFailure(phase, true, fault))
+      else if (fault !== this) failures.addAll(fault.failures)
+    } catch (error: Throwable) {
+      failures.add(NativeFailure(phase, exclusive, error))
+    }
+  }
 }

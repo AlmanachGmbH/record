@@ -5,6 +5,7 @@ import android.util.Log
 import com.llfbandit.record.record.audio_manager.AndroidAudioEnvironment
 import com.llfbandit.record.record.audio_manager.AudioEnvironment
 import com.llfbandit.record.record.model.RecordConfig
+import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordState
 import com.llfbandit.record.record.model.RecordStop
 import com.llfbandit.record.record.recorder.NoInputDeviceException
@@ -26,7 +27,7 @@ import io.flutter.plugin.common.MethodChannel
 /** Method-channel adapter for one recorder; delegates the work to [RecorderController]. */
 class RecorderWrapper(
   context: Context,
-  recorderId: String,
+  private val recorderId: String,
   messenger: BinaryMessenger,
 ) {
   companion object {
@@ -35,6 +36,9 @@ class RecorderWrapper(
     const val EVENTS_RECORD_CHANNEL = "com.llfbandit.record/eventsRecord/"
     const val CONFIG_CHANGED_CHANNEL = "com.llfbandit.record/configChanged/"
   }
+
+  internal var closing = false
+    private set
 
   private val dispatcher = RecorderDispatcher()
   private val handler = dispatcher.handler
@@ -65,8 +69,8 @@ class RecorderWrapper(
         // The take may end on its own (a failure, a route change): stream readers must not hang.
         recordStreamHandler.sendEndOfStream()
       }
-      // Already reported via onStopped; only log.
       override fun onError(error: Throwable) {
+        if (error is TakeFault && error.path != null) fail(error, stateStreamHandler::sendManagedError)
         Log.e(TAG, error.message ?: error.toString(), error)
       }
       override fun onConfigChanged(config: RecordConfig) = notifyConfigChanged(config)
@@ -102,9 +106,9 @@ class RecorderWrapper(
   private fun startRecording(config: RecordConfig, result: MethodChannel.Result) {
     dispatcher.post {
       try {
-        controller.start(config) { error -> if (error == null) result.success(null) else fail(result, error) }
+        controller.start(config) { error -> if (error == null) result.success(null) else fail(error, result::error) }
       } catch (e: Exception) {
-        fail(result, e)
+        fail(e, result::error)
       }
     }
   }
@@ -130,12 +134,17 @@ class RecorderWrapper(
 
   /** Answers once the recorder is fully torn down. */
   fun dispose(result: MethodChannel.Result?) {
+    if (closing) {
+      result?.error("record", "Recorder is closing.", null)
+      return
+    }
+    closing = true
     dispatcher.post {
       try {
         controller.dispose()
         result?.success(null)
       } catch (e: Exception) {
-        result?.let { fail(it, e) }
+        result?.let { fail(e, it::error) }
       } finally {
         dispatcher.quit()
       }
@@ -154,16 +163,25 @@ class RecorderWrapper(
         val value = block()
         result.success(if (value == Unit) null else value)
       } catch (e: Exception) {
-        fail(result, e)
+        fail(e, result::error)
       }
     }
   }
 
   // `details` must be codec-encodable; a Throwable is not.
-  private fun fail(result: MethodChannel.Result, error: Throwable) {
+  private fun fail(error: Throwable, send: (String, String?, Any?) -> Unit) {
+    if (error is TakeFault && error.path != null && error.failures.isNotEmpty()) {
+      val primary = error.primary
+      val code = if (primary.exclusive) "managed_release_unconfirmed_v1" else "managed_take_failed_released_v1"
+      val details = primary.details + mapOf("version" to 1, "recorderId" to recorderId, "path" to error.path,
+        "secondary" to error.failures.filter { it !== primary }.map { it.details })
+      send(code, primary.error.message, details)
+      return
+    }
     // The Dart side turns this code back into a RecordResumeNoDeviceException.
-    val code = if (error is NoInputDeviceException) "no_input_device" else "record"
-    result.error(code, error.message ?: error.toString(), error.cause?.toString())
+    val original = (error as? TakeFault)?.failures?.firstOrNull()?.error ?: error
+    val code = if (original is NoInputDeviceException) "no_input_device" else "record"
+    send(code, original.message ?: original.toString(), original.cause?.toString())
   }
 
   private fun notifyConfigChanged(config: RecordConfig) {

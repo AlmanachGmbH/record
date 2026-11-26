@@ -4,6 +4,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
+import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordConfig
 
 class AudioEffectsManager(private val audioSessionId: Int) {
@@ -39,8 +40,13 @@ class AudioEffectsManager(private val audioSessionId: Int) {
   }
 
   fun release() {
-    agc?.release()
-    aec?.release()
-    ns?.release()
+    val faults = TakeFault()
+    faults.attempt("automatic gain release") { agc?.release() }
+    faults.attempt("echo canceler release") { aec?.release() }
+    faults.attempt("noise suppressor release") { ns?.release() }
+    agc = null
+    aec = null
+    ns = null
+    faults.result?.let { throw it }
   }
 }

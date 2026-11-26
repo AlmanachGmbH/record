@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.util.Log
 import com.llfbandit.record.record.audio_manager.AudioEffectsManager
+import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordConfig
 import com.llfbandit.record.record.recorder.engine.DEFAULT_AMPLITUDE_DB
 
@@ -37,12 +38,8 @@ class PCMReader(
   private var filled = 0
   private val bufferSize = minBufferSize * 4
   private var reader: AudioRecord = createReader()
-  private var effects = try {
-    AudioEffectsManager(reader.audioSessionId).also { it.apply(config) }
-  } catch (e: Exception) {
-    reader.release()
-    throw e
-  }
+  private var effects = effectsFor(reader)
+  private var failedStop: AudioRecord? = null
   private var routingListener: AudioRouting.OnRoutingChangedListener? = null
   private var routingHandler: Handler? = null
 
@@ -56,8 +53,12 @@ class PCMReader(
   }
 
   override fun stop() {
-    if (reader.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-      reader.stop()
+    try {
+      if (reader.recordingState == AudioRecord.RECORDSTATE_RECORDING) reader.stop()
+    } catch (error: Exception) {
+      if (!config.managedFile) throw error
+      failedStop = reader
+      throw TakeFault().apply { attempt("reader.stop") { throw error } }
     }
   }
 
@@ -104,25 +105,20 @@ class PCMReader(
   @Throws(Exception::class)
   override fun recreate(device: AudioDeviceInfo?) {
     val newReader = createReaderRetrying(device)
-    val newEffects = try {
-      AudioEffectsManager(newReader.audioSessionId).also { it.apply(config) }
-    } catch (e: Exception) {
-      newReader.release()
-      throw e
-    }
-
-    // Release effects before the reader: effects depend on the reader's audio session.
-    effects.release()
-    releaseReader()
+    val newEffects = effectsFor(newReader)
+    val oldReader = reader
+    val oldEffects = effects
+    val listener = routingListener
     reader = newReader
     effects = newEffects
-    routingListener?.let { newReader.addOnRoutingChangedListener(it, routingHandler) }
+    routingListener = null
+    releaseReader(oldReader, oldEffects, listener)
+    routingListener = listener
+    listener?.let { newReader.addOnRoutingChangedListener(it, routingHandler) }
   }
 
   override fun release() {
-    stop()
-    effects.release()
-    releaseReader()
+    releaseReader(reader, effects, routingListener)
     routingListener = null
     routingHandler = null
   }
@@ -134,15 +130,34 @@ class PCMReader(
         return createReader(device)
       } catch (e: Exception) {
         // The replacement device may not be there yet.
-        if (attempt++ == MAX_REBUILD_ATTEMPTS) throw e
+        if (e is TakeFault || attempt++ == MAX_REBUILD_ATTEMPTS) throw e
         Thread.sleep(REBUILD_RETRY_DELAY_MS)
       }
     }
   }
 
-  private fun releaseReader() {
-    routingListener?.let { reader.removeOnRoutingChangedListener(it) }
-    reader.release()
+  private fun effectsFor(record: AudioRecord): AudioEffectsManager {
+    var manager: AudioEffectsManager? = null
+    try {
+      manager = AudioEffectsManager(record.audioSessionId)
+      manager.apply(config)
+      return manager
+    } catch (e: Exception) {
+      val faults = TakeFault()
+      faults.attempt("effects.apply", false) { throw e }
+      faults.attempt("effects.release") { manager?.release() }
+      faults.attempt("reader.release") { record.release() }
+      throw if (faults.failures.size == 1) e else faults
+    }
+  }
+
+  private fun releaseReader(record: AudioRecord, effects: AudioEffectsManager, listener: AudioRouting.OnRoutingChangedListener?) {
+    val faults = TakeFault()
+    faults.attempt("reader.stop") { if (record !== failedStop && record.recordingState == AudioRecord.RECORDSTATE_RECORDING) record.stop() }
+    faults.attempt("effects.release") { effects.release() }
+    faults.attempt("route.detach") { listener?.let(record::removeOnRoutingChangedListener) }
+    faults.attempt("reader.release") { record.release() }
+    faults.result?.let { throw it }
   }
 
   @SuppressLint("MissingPermission")
@@ -164,23 +179,25 @@ class PCMReader(
       throw Exception("Unable to instantiate PCM reader.", e)
     }
 
-    if (reader.state != AudioRecord.STATE_INITIALIZED) {
-      reader.release()
-      throw Exception("PCM reader failed to initialize.")
+    try {
+      check(reader.state == AudioRecord.STATE_INITIALIZED) { "PCM reader failed to initialize." }
+      if (device != null && !reader.setPreferredDevice(device)) {
+        Log.w(TAG, "Unable to set device: ${device.productName}")
+      }
+      return reader
+    } catch (e: Exception) {
+      val faults = TakeFault()
+      faults.attempt("reader.initialize", false) { throw e }
+      faults.attempt("reader.release") { reader.release() }
+      throw if (faults.failures.size == 1) e else faults
     }
-
-    if (device != null && !reader.setPreferredDevice(device)) {
-      Log.w(TAG, "Unable to set device: ${device.productName}")
-    }
-
-    return reader
   }
 
   @Throws(Exception::class)
   private fun minBufferSize(): Int {
     val sampleRate = mediaFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
     val size = AudioRecord.getMinBufferSize(sampleRate, getChannelsConfig(), getAudioFormat())
-    if (size == AudioRecord.ERROR_BAD_VALUE || size == AudioRecord.ERROR) {
+    if (size <= 0) {
       throw Exception("Recording config is not supported by the hardware, or an invalid config was provided.")
     }
     return size

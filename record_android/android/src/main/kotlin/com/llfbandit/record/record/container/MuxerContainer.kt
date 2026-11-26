@@ -3,6 +3,7 @@ package com.llfbandit.record.record.container
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import com.llfbandit.record.record.model.TakeFault
 import java.nio.ByteBuffer
 
 /**
@@ -66,13 +67,11 @@ class MuxerContainer(
   }
 
   override fun release() {
-    try {
-      // Throws if no sample was written; still release.
-      stop()
-    } finally {
-      mMuxer?.release()
-      mMuxer = null
-    }
+    val faults = TakeFault()
+    faults.attempt("muxer.stop") { stop() }
+    faults.attempt("muxer.release") { mMuxer?.release() }
+    mMuxer = null
+    faults.result?.let { throw it }
   }
 
   override fun onCsdBuffer(csd: ByteArray?) {

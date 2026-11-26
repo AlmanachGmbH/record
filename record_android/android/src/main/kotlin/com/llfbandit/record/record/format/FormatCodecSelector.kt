@@ -20,7 +20,7 @@ internal object FormatCodecSelector {
   ): EncoderSetup {
 
     // Clamp config to device caps.
-    val clamped = adjustToDeviceCapabilities(config)
+    val clamped = if (config.managedFile) config else adjustToDeviceCapabilities(config)
 
     // Load MediaFormat from given config and adjust it from codec caps.
     val mediaFormat = format.getMediaFormat(clamped)
@@ -37,7 +37,9 @@ internal object FormatCodecSelector {
 
       try {
         val caps = info.getCapabilitiesForType(format.mimeTypeAudio)
-        if (caps != null && adjustToCapabilities(caps, mediaFormat)) {
+        val supported = if (config.managedFile) caps?.isFormatSupported(mediaFormat) == true
+          else caps != null && adjustToCapabilities(caps, mediaFormat)
+        if (supported) {
           val negotiated = negotiated(clamped, mediaFormat)
           return EncoderSetup(MediaCodecEncoder(negotiated, format, mediaFormat, onChunk, info.name), mediaFormat, negotiated)
         }
