@@ -4,6 +4,7 @@ import android.media.AudioDeviceInfo
 import android.os.Handler
 import com.llfbandit.record.record.encoder.IEncoder
 import com.llfbandit.record.record.format.Format
+import com.llfbandit.record.record.model.atTakeBoundary
 import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordConfig
 import com.llfbandit.record.record.recorder.AudioDeadObjectException
@@ -49,21 +50,36 @@ class PcmCaptureEngine(
       negotiated = settled
       // Assigned first so a reader failure still stops the encoder.
       encoder = enc
-      val r = createSource(negotiated, mediaFormat)
+      val r = atTakeBoundary(config.managedFile, "reader.acquire", true) {
+        createSource(negotiated, mediaFormat)
+      }
       reader = r
       // A slow codec start would overrun AudioRecord's buffer.
       enc.startEncoding()
       if (!startCapture(r)) throw Exception("PCM reader failed to start.")
       // Track moves, so an unplug of the device capture just left still counts as a loss.
-      r.watchRoute(handler) { reader?.let { route.moved(it.routedDevice) } }
+      r.watchRoute(handler) {
+        if (reader === r) try {
+          route.moved(r.routedDevice)
+        } catch (error: Throwable) {
+          if (!config.managedFile) throw error
+          onRemovalFailure(error)
+        }
+      }
       // Only an unplug is a loss: a route change alone may be a newly plugged device.
-      unwatchRemovals = removals.watch { if (reader === r && route.lost(it)) reportRouteLost() }
-    } catch (e: Exception) {
+      unwatchRemovals = atTakeBoundary(config.managedFile, "removal.register", true) {
+        removals.watch { if (reader === r && route.lost(it)) reportRouteLost() }
+      }
+      scheduleRead()
+    } catch (e: Throwable) {
       throw fail(e)
     }
 
-    scheduleRead()
     return negotiated
+  }
+
+  internal fun onRemovalFailure(error: Throwable) {
+    if (reader != null) onEvent(this, CaptureEvent.Failed(fail(error)))
   }
 
   override fun pause(): Boolean {
@@ -81,8 +97,9 @@ class PcmCaptureEngine(
     if (!needsRebuild) {
       try {
         r.stop()
-      } catch (error: TakeFault) {
-        throw fail(error)
+      } catch (error: Throwable) {
+        if (!config.managedFile && error !is TakeFault) throw error
+        throw fail(TakeFault().apply { add("reader.stop", true, error) })
       }
     }
     return true
@@ -90,6 +107,15 @@ class PcmCaptureEngine(
 
   override fun resume(device: AudioDeviceInfo?): Bound {
     val r = reader ?: throw IllegalStateException("Capture cannot resume.")
+    return try {
+      resumeReader(r, device)
+    } catch (error: Throwable) {
+      if (!config.managedFile) throw error
+      throw fail(error)
+    }
+  }
+
+  private fun resumeReader(r: PcmSource, device: AudioDeviceInfo?): Bound {
     if (!route.isLost && !needsRebuild) {
       if (startCapture(r)) {
         paused = false
@@ -106,7 +132,8 @@ class PcmCaptureEngine(
     val r = reader ?: return Bound.NoInput
     return try {
       moveCapture(r, device)
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
+      if (!config.managedFile && e !is Exception) throw e
       Bound.Failed(fail(e))
     }
   }
@@ -162,7 +189,8 @@ class PcmCaptureEngine(
 
   private fun scheduleRead() {
     handler.removeCallbacks(readTick)
-    handler.postDelayed(readTick, READ_PERIOD_MS)
+    val accepted = handler.postDelayed(readTick, READ_PERIOD_MS)
+    check(accepted || !config.managedFile) { "Recorder queue rejected the next read." }
   }
 
   private fun readAvailable() {
@@ -172,16 +200,17 @@ class PcmCaptureEngine(
     val enc = encoder ?: return
     try {
       encodeAvailable(r, enc)
+      scheduleRead()
     } catch (_: AudioDeadObjectException) {
       // The device went away without the framework re-routing us anywhere.
       needsRebuild = true
       reportRouteLost()
       return
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
+      if (!config.managedFile && e !is Exception) throw e
       onEvent(this, CaptureEvent.Failed(fail(e)))
       return
     }
-    scheduleRead()
   }
 
   private fun encodeAvailable(r: PcmSource, enc: IEncoder) {
@@ -202,7 +231,7 @@ class PcmCaptureEngine(
       if (capturing) encodeAvailable(r, enc)
       if (flush) r.flush().takeIf { it.isNotEmpty() }?.let(enc::encode)
       null
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       e
     }
   }
@@ -220,13 +249,14 @@ class PcmCaptureEngine(
     val faults = TakeFault()
     if (content != null) faults.attempt("capture", false) { throw content }
     val initialFailures = faults.failures.size
-    faults.attempt("read.detach") { handler.removeCallbacks(readTick) }
     val r = reader
     val enc = encoder
     reader = null
     encoder = null
-    faults.attempt("removal.detach") { unwatchRemovals?.close() }
+    val subscription = unwatchRemovals
     unwatchRemovals = null
+    faults.attempt("read.detach") { handler.removeCallbacks(readTick) }
+    faults.attempt("removal.detach") { subscription?.close() }
     val detachError = faults.failures.getOrNull(initialFailures)
     val beforeReader = faults.failures.size
     faults.attempt("reader.release") { r?.release() }

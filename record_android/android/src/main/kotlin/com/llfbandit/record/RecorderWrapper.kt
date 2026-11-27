@@ -40,9 +40,6 @@ class RecorderWrapper(
   internal var closing = false
     private set
 
-  private val dispatcher = RecorderDispatcher()
-  private val handler = dispatcher.handler
-
   private val stateStreamHandler = RecorderStateStreamHandler()
   private val recordStreamHandler = RecorderRecordStreamHandler()
   private var eventChannel: EventChannel? =
@@ -52,15 +49,43 @@ class RecorderWrapper(
   private val configChangedChannel =
     MethodChannel(messenger, CONFIG_CHANGED_CHANNEL + recorderId)
 
-  private val environment: AudioEnvironment = AndroidAudioEnvironment(context, handler)
+  private val dispatcher = RecorderDispatcher()
+  private val handler = dispatcher.handler
+  private val environment: AudioEnvironment
+  private val controller: RecorderController
 
-  private val controller: RecorderController = RecorderController(
+  init {
+    var stateRegistration = false
+    var recordRegistration = false
+    try {
+      environment = AndroidAudioEnvironment(context, handler)
+      controller = createController(context)
+      environment.onEvent = controller::onEnvironmentEvent
+      stateRegistration = true
+      eventChannel?.setStreamHandler(stateStreamHandler)
+      recordRegistration = true
+      eventRecordChannel?.setStreamHandler(recordStreamHandler)
+    } catch (error: Throwable) {
+      val faults = TakeFault()
+      if (stateRegistration) faults.attempt("state-channel.detach") { eventChannel?.setStreamHandler(null) }
+      if (recordRegistration) faults.attempt("record-channel.detach") { eventRecordChannel?.setStreamHandler(null) }
+      faults.attempt("dispatcher.quit") { dispatcher.quit() }
+      for (failure in faults.failures) if (failure.error !== error) error.addSuppressed(failure.error)
+      throw error
+    }
+  }
+
+  private fun createController(context: Context): RecorderController = RecorderController(
     environment = environment,
     engineFactory = { config ->
-      val removals = DeviceRemovals { InputDevices.watchRemovals(context, handler, it) }
+      lateinit var pcm: PcmCaptureEngine
+      val removals = DeviceRemovals { removed ->
+        if (config.managedFile) InputDevices.watchRemovals(context, handler, removed, pcm::onRemovalFailure)
+        else InputDevices.watchRemovals(context, handler, removed)
+      }
       val hasInputDevices = { InputDevices.hasAny(context) }
       if (config.useLegacy) MediaCaptureEngine(context, config, ::onCaptureEvent, removals, handler, hasInputDevices)
-      else PcmCaptureEngine(config, ::onCaptureEvent, removals, handler, hasInputDevices)
+      else PcmCaptureEngine(config, ::onCaptureEvent, removals, handler, hasInputDevices).also { pcm = it }
     },
     sink = object : RecorderSink {
       override fun onState(state: RecordState) = stateStreamHandler.sendStateEvent(state)
@@ -76,12 +101,6 @@ class RecorderWrapper(
       override fun onConfigChanged(config: RecordConfig) = notifyConfigChanged(config)
     },
   )
-
-  init {
-    environment.onEvent = controller::onEnvironmentEvent
-    eventChannel?.setStreamHandler(stateStreamHandler)
-    eventRecordChannel?.setStreamHandler(recordStreamHandler)
-  }
 
   private fun onCaptureEvent(source: CaptureEngine, event: CaptureEvent) {
     when (event) {
@@ -104,12 +123,8 @@ class RecorderWrapper(
 
   // Answered once capture runs or fails.
   private fun startRecording(config: RecordConfig, result: MethodChannel.Result) {
-    dispatcher.post {
-      try {
-        controller.start(config) { error -> if (error == null) result.success(null) else fail(error, result::error) }
-      } catch (e: Exception) {
-        fail(e, result::error)
-      }
+    submit(result) {
+      controller.start(config) { error -> if (error == null) result.success(null) else fail(error, result::error) }
     }
   }
 
@@ -139,33 +154,50 @@ class RecorderWrapper(
       return
     }
     closing = true
-    dispatcher.post {
-      try {
-        controller.dispose()
-        result?.success(null)
-      } catch (e: Exception) {
-        result?.let { fail(e, it::error) }
-      } finally {
-        dispatcher.quit()
-      }
-    }
-
-    eventChannel?.setStreamHandler(null)
+    val detached = TakeFault()
+    detached.attempt("state-channel.detach") { eventChannel?.setStreamHandler(null) }
+    detached.attempt("record-channel.detach") { eventRecordChannel?.setStreamHandler(null) }
     eventChannel = null
-    eventRecordChannel?.setStreamHandler(null)
     eventRecordChannel = null
+    try {
+      dispatcher.post {
+        val terminal = try {
+          controller.dispose()
+          null
+        } catch (error: Throwable) {
+          error
+        }
+        detached.attempt("dispatcher.quit") { dispatcher.quit() }
+        val error = if (detached.result == null) terminal else {
+          if (terminal != null && terminal !is TakeFault) detached.add("dispose", true, terminal)
+          controller.disposalError(detached)
+        }
+        if (error == null) result?.success(null) else result?.let { fail(error, it::error) }
+      }
+    } catch (error: Throwable) {
+      detached.add("dispatcher.post", true, error)
+      detached.attempt("dispatcher.quit") { dispatcher.quit() }
+      result?.let { fail(detached, it::error) }
+    }
   }
 
-  // Runs on the control thread; the block's value (Unit for actions) answers the call.
-  private fun run(result: MethodChannel.Result, block: () -> Any?) {
-    dispatcher.post {
-      try {
-        val value = block()
-        result.success(if (value == Unit) null else value)
-      } catch (e: Exception) {
-        fail(e, result::error)
+  private fun submit(result: MethodChannel.Result, block: () -> Unit) {
+    try {
+      dispatcher.post {
+        try {
+          block()
+        } catch (error: Throwable) {
+          fail(error, result::error)
+        }
       }
+    } catch (error: Throwable) {
+      fail(error, result::error)
     }
+  }
+
+  private fun run(result: MethodChannel.Result, block: () -> Any?) = submit(result) {
+    val value = block()
+    result.success(if (value == Unit) null else value)
   }
 
   // `details` must be codec-encodable; a Throwable is not.

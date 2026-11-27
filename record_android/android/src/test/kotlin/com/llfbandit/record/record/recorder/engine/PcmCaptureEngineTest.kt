@@ -285,6 +285,157 @@ class PcmCaptureEngineTest {
     }
   }
 
+  @Test
+  @Config(sdk = [33], shadows = [ProbeRecord::class, ProbeCaps::class, StereoRoute::class, com.llfbandit.record.WireCodec::class])
+  fun constructionAndActiveErrorsSettleOnlyTheAcquiredHandles() {
+    for (stage in listOf("buffer", "acquire", "initialize", "attach", "read", "pause", "resume", "replace")) {
+      for (linkage in listOf(false, true)) {
+        ProbeRecord.reset()
+        installCodecs(true)
+        val b = File.createTempFile("managed-fault", ".m4a")
+        val handler = Handler(Looper.getMainLooper())
+        val engine = PcmCaptureEngine(managedConfig(b), { _, event -> events += event },
+          { AutoCloseable {} }, handler, { true })
+        val cause = if (linkage) UnsatisfiedLinkError(stage) else IllegalStateException(stage)
+        val point = when (stage) {
+          "pause" -> "stop"
+          "resume" -> "start"
+          "replace" -> "attach"
+          else -> stage
+        }
+        val inject: (String) -> Unit = { if (it == point) throw cause }
+        val fault = when (stage) {
+          "read", "pause", "resume", "replace" -> {
+            engine.start()
+            if (stage == "resume" || stage == "replace") assertTrue(engine.pause())
+            ProbeRecord.inject = inject
+            when (stage) {
+              "read" -> engine.stop(false) as TakeFault
+              "pause" -> assertThrows(TakeFault::class.java) { engine.pause() }
+              "resume" -> assertThrows(TakeFault::class.java) { engine.resume(null) }
+              else -> (engine.captureOn(null) as Bound.Failed).cause as TakeFault
+            }
+          }
+          else -> {
+            ProbeRecord.inject = inject
+            assertThrows(TakeFault::class.java) { engine.start() }
+          }
+        }
+        assertTrue(fault.failures.any { it.error === cause })
+        assertEquals(stage in listOf("acquire", "pause"), fault.primary.exclusive)
+        assertNull(engine.stop(true))
+        val acquired = ProbeRecord.acquiredHandles
+        val expected = when (stage) { "buffer" -> 0; "replace" -> 2; else -> 1 }
+        assertEquals(expected, acquired.size)
+        val released = if (stage == "acquire") emptyList() else acquired
+        assertEquals(released, ProbeRecord.releaseAttempts)
+        assertEquals(released, ProbeRecord.releasedHandles)
+        assertTrue(b.exists())
+      }
+    }
+  }
+
+  @Test
+  @Config(sdk = [33], shadows = [ProbeRecord::class, ProbeGain::class, ProbeEcho::class, ProbeEffects::class])
+  fun partialEffectSetupAccountsForEveryReturnedHandle() {
+    val cfg = managedConfig(File.createTempFile("effects-owned", ".m4a"))
+    val format = Format.selectFormat(cfg.encoder).getMediaFormat(cfg)
+    for (stage in listOf("agc.acquire", "effect.status", "echo.query")) {
+      for (link in listOf(false, true)) for (badRelease in listOf(false, true)) {
+        ProbeRecord.reset()
+        ProbeGain.partial = false
+        ProbeGain.gains.clear()
+        ProbeGain.attempts.clear()
+        val cause = if (link) LinkageError(stage) else IllegalStateException(stage)
+        ProbeRecord.inject = { if (it == stage && (stage != "effect.status" || link)) throw cause }
+        ProbeGain.status = if (stage == "effect.status") -1 else 0
+        if (badRelease) ProbeRecord.faults = setOf("gain.release", "release")
+        try {
+          val fault = assertThrows(TakeFault::class.java) { com.llfbandit.record.record.recorder.PCMReader(cfg, format) }
+          assertEquals(badRelease || stage == "agc.acquire", fault.primary.exclusive)
+          if (stage != "effect.status" || link) assertTrue(fault.failures.any { it.error === cause })
+          else assertTrue(fault.failures.first().error.message!!.contains("returned -1"))
+          assertEquals(ProbeGain.gains, ProbeGain.attempts)
+          assertEquals(if (stage == "agc.acquire") 0 else 1, ProbeGain.gains.size)
+          assertEquals(ProbeRecord.acquiredHandles, ProbeRecord.releaseAttempts)
+          assertEquals(if (badRelease) emptyList() else ProbeRecord.acquiredHandles, ProbeRecord.releasedHandles)
+          if (badRelease) assertEquals("reader.release", fault.failures.last().phase)
+          assertTrue(File(cfg.path!!).exists())
+        } finally {
+          ProbeGain.status = 0
+          ProbeRecord.inject = {}
+          ProbeRecord.faults = emptySet()
+        }
+      }
+    }
+  }
+
+  @Test
+  @Config(sdk = [33], shadows = [ProbeRecord::class, ProbeCaps::class, RegistrationManager::class])
+  fun registrationErrorsRollbackTheIdenticalCallbackBeforeAndAfterInsertion() {
+    val ctx = ApplicationProvider.getApplicationContext<Context>()
+    val manager = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    val handler = Handler(Looper.getMainLooper())
+    val callbacks = org.robolectric.util.ReflectionHelpers.getField<Map<AudioDeviceCallback, *>>(manager, "mDeviceCallbacks")
+    for (stage in listOf("before", "after")) for (failed in listOf(false, true)) {
+      RegistrationManager.reset()
+      val cause = UnsatisfiedLinkError(stage)
+      RegistrationManager.inject = { if (it == stage) throw cause }
+      RegistrationManager.closeFault = failed
+      try {
+        val fault = assertThrows(TakeFault::class.java) { InputDevices.watchRemovals(ctx, handler) {} }
+        assertTrue(fault.failures.first().error === cause)
+        assertEquals(failed, fault.primary.exclusive)
+        val owned = RegistrationManager.registered.single()
+        assertTrue(owned === RegistrationManager.unregistered.single())
+        assertEquals(stage == "after" && failed, callbacks.containsKey(owned))
+      } finally {
+        RegistrationManager.inject = {}
+        RegistrationManager.closeFault = false
+        callbacks.keys.toList().forEach(manager::unregisterAudioDeviceCallback)
+      }
+    }
+  }
+
+  @Test
+  @Config(sdk = [33], shadows = [ProbeRecord::class, ProbeCaps::class])
+  fun finalFlushAndRejectedReadSchedulingCannotSkipReaderRelease() {
+    for (stage in listOf("flush", "reject", "tick")) for (link in listOf(false, true)) {
+      ProbeRecord.reset()
+      installCodecs(true)
+      val b = File.createTempFile("terminal-read", ".m4a")
+      val thread = android.os.HandlerThread("test-queue").apply { start() }
+      val queue = Handler(thread.looper)
+      val cause = if (link) LinkageError(stage) else IllegalStateException(stage)
+      val engine = PcmCaptureEngine(managedConfig(b), { _, event -> events += event }, { AutoCloseable {} }, queue, { true },
+        { config, format ->
+          val reader = com.llfbandit.record.record.recorder.PCMReader(config, format)
+          object : com.llfbandit.record.record.recorder.PcmSource by reader {
+            override fun flush(): ByteArray { if (stage == "flush") throw cause; return reader.flush() }
+            override fun read(): ByteArray { if (stage == "tick") throw cause; return reader.read() }
+          }
+        })
+      try {
+        if (stage == "reject") { thread.quitSafely(); thread.join(3000) }
+        val fault = if (stage == "reject") assertThrows(TakeFault::class.java) { engine.start() } else {
+          engine.start()
+          if (stage == "flush") engine.stop(false) as TakeFault else {
+            val tick = engine.javaClass.getDeclaredField("readTick").apply { isAccessible = true }.get(engine) as Runnable
+            tick.run()
+            (events.filterIsInstance<CaptureEvent.Failed>().last().cause as TakeFault)
+          }
+        }
+        assertFalse(fault.primary.exclusive)
+        if (stage == "reject") assertTrue(fault.primary.error.message!!.contains("rejected"))
+        else assertTrue(fault.primary.error === cause)
+        assertEquals(ProbeRecord.acquiredHandles, ProbeRecord.releaseAttempts)
+        assertEquals(ProbeRecord.acquiredHandles, ProbeRecord.releasedHandles)
+        assertNull(engine.stop(true))
+        assertTrue(b.exists())
+      } finally { thread.quitSafely(); thread.join(3000) }
+    }
+  }
+
   internal fun installCodecs(vararg supported: Boolean) {
     ShadowMediaCodecList.reset()
     ProbeCaps.answers = supported.toMutableList()
@@ -329,7 +480,16 @@ class ProbeCaps {
 
 @Implements(AudioDeviceInfo::class)
 class StereoRoute {
-  companion object { var channels = intArrayOf(2) }
+  @RealObject lateinit var actualDevice: AudioDeviceInfo
+  companion object {
+    var channels = intArrayOf(2)
+    var badId: AudioDeviceInfo? = null
+    val idFailure = UnsatisfiedLinkError("controlled removal id failure")
+  }
+  @Implementation fun getId(): Int {
+    if (actualDevice === badId) throw idFailure
+    return Shadow.directlyOn<Int, AudioDeviceInfo>(actualDevice, AudioDeviceInfo::class.java, "getId")
+  }
   @Implementation fun getChannelCounts() = channels
 }
 
@@ -341,6 +501,10 @@ class ProbeRecord {
       java.util.Collections.newSetFromMap(java.util.IdentityHashMap<AudioRecord, Boolean>())
     )
     val created = mutableListOf<Int>()
+    val acquiredHandles = mutableListOf<AudioRecord>()
+    val releaseAttempts = mutableListOf<AudioRecord>()
+    val releasedHandles = mutableListOf<AudioRecord>()
+    var inject: (String) -> Unit = {}
     val started = mutableListOf<Int>()
     val cleanup = mutableListOf<String>()
     var faults = emptySet<String>()
@@ -349,46 +513,62 @@ class ProbeRecord {
     var autonomousReadError = false
     var supplyChunk = false
     var initialized = true
-    fun reset() { observed.clear(); created.clear(); started.clear(); cleanup.clear(); initialized = true; faults = emptySet(); route = null; autonomousReadError = false; supplyChunk = false; StereoRoute.channels = intArrayOf(2) }
-    @JvmStatic @Implementation fun getMinBufferSize(rate: Int, channels: Int, encoding: Int) = 1024
+    fun reset() { acquiredHandles.clear(); releaseAttempts.clear(); releasedHandles.clear(); inject = {}; observed.clear(); created.clear(); started.clear(); cleanup.clear(); initialized = true; faults = emptySet(); route = null; autonomousReadError = false; supplyChunk = false; StereoRoute.channels = intArrayOf(2) }
+    @JvmStatic @Implementation fun getMinBufferSize(rate: Int, channels: Int, encoding: Int): Int { inject("buffer"); return 1024 }
   }
   private var rate = 0
   private var running = false
   @Implementation fun __constructor__(source: Int, rate: Int, channels: Int, encoding: Int, size: Int) {
     this.rate = rate
     observed.add(actual)
+    acquiredHandles += actual
+    inject("acquire")
     created += rate
     check(channels == AudioFormat.CHANNEL_IN_MONO)
     check(source == if (rate == 8000) MediaRecorder.AudioSource.DEFAULT else MediaRecorder.AudioSource.MIC)
   }
-  @Implementation fun getState() = if (initialized) AudioRecord.STATE_INITIALIZED else AudioRecord.STATE_UNINITIALIZED
+  @Implementation fun getState(): Int {
+    inject("initialize")
+    return if (initialized) AudioRecord.STATE_INITIALIZED else AudioRecord.STATE_UNINITIALIZED
+  }
   @Implementation fun getRecordingState() = if (running) AudioRecord.RECORDSTATE_RECORDING else AudioRecord.RECORDSTATE_STOPPED
-  @Implementation fun startRecording() { running = true; started += rate }
-  @Implementation fun stop() { running = false; stage("stop") }
+  @Implementation fun startRecording() { inject("start"); running = true; started += rate }
+  @Implementation fun stop() { running = false; stage("stop"); inject("stop") }
   @Implementation fun release() {
-    if (observed.contains(actual)) stage("release")
+    if (observed.contains(actual)) {
+      releaseAttempts += actual
+      stage("release")
+      inject("release")
+      releasedHandles += actual
+    }
     else println("Late release of a different AudioRecord: ${Thread.currentThread().stackTrace.take(12)}")
   }
   @Implementation fun getAudioSessionId() = 1
   @Implementation fun getRoutedDevice(): AudioDeviceInfo? = if (rate == 8000) testAudioDevice(19) else route
   @Implementation fun read(buffer: ShortArray, offset: Int, count: Int, mode: Int): Int {
+    inject("read")
     check(!autonomousReadError) { "autonomous read" }
     if (!supplyChunk) return 0
     supplyChunk = false
     java.util.Arrays.fill(buffer, offset, offset + count, 127.toShort())
     return count
   }
-  @Implementation fun addOnRoutingChangedListener(listener: AudioRouting.OnRoutingChangedListener, handler: Handler?) {}
+  @Implementation fun addOnRoutingChangedListener(listener: AudioRouting.OnRoutingChangedListener, handler: Handler?) { inject("attach") }
   @Implementation fun removeOnRoutingChangedListener(listener: AudioRouting.OnRoutingChangedListener) { stage("detach") }
 }
 
 @Implements(android.media.audiofx.AutomaticGainControl::class)
 class ProbeGain : ProbeEffects() {
   companion object {
+    val gains = mutableListOf<android.media.audiofx.AudioEffect>()
+    val attempts = mutableListOf<android.media.audiofx.AudioEffect>()
+    var status = 0
     var partial = false
     @JvmStatic @Implementation fun isAvailable() = true
-    @JvmStatic @Implementation fun create(id: Int) =
-      org.robolectric.shadow.api.Shadow.newInstanceOf(android.media.audiofx.AutomaticGainControl::class.java)
+    @JvmStatic @Implementation fun create(id: Int): android.media.audiofx.AutomaticGainControl {
+      ProbeRecord.inject("agc.acquire")
+      return Shadow.newInstanceOf(android.media.audiofx.AutomaticGainControl::class.java).also { gains += it }
+    }
   }
 }
 
@@ -396,6 +576,7 @@ class ProbeGain : ProbeEffects() {
 class ProbeEcho {
   companion object {
     @JvmStatic @Implementation fun isAvailable(): Boolean {
+      ProbeRecord.inject("echo.query")
       if (ProbeGain.partial) throw IllegalStateException("effect acquisition")
       return false
     }
@@ -404,8 +585,12 @@ class ProbeEcho {
 
 @Implements(android.media.audiofx.AudioEffect::class)
 open class ProbeEffects {
-  @Implementation fun setEnabled(enabled: Boolean) = 0
-  @Implementation fun release() { ProbeRecord.stage("gain.release") }
+  @RealObject lateinit var actualEffect: android.media.audiofx.AudioEffect
+  @Implementation fun setEnabled(enabled: Boolean): Int {
+    ProbeRecord.inject("effect.status")
+    return ProbeGain.status
+  }
+  @Implementation fun release() { ProbeGain.attempts += actualEffect; ProbeRecord.stage("gain.release") }
 }
 
 @Implements(AudioManager::class)
@@ -413,6 +598,7 @@ class RegistrationManager {
   @RealObject lateinit var manager: AudioManager
   @Implementation fun registerAudioDeviceCallback(callback: AudioDeviceCallback, handler: Handler?) {
     registered += callback
+    inject("before")
     if (before) throw IllegalStateException("before callback insertion").also { sourceError = it }
     registering.set(true)
     try {
@@ -431,6 +617,7 @@ class RegistrationManager {
   }
 
   companion object {
+    var inject: (String) -> Unit = {}
     val registering = ThreadLocal<Boolean>()
     val registered = mutableListOf<AudioDeviceCallback>()
     val unregistered = mutableListOf<AudioDeviceCallback>()
@@ -440,6 +627,7 @@ class RegistrationManager {
     var sourceError = IllegalStateException("device enumeration after registration")
     var releaseError = IllegalStateException("callback unregister")
     fun reset() {
+      inject = {}
       registered.clear()
       unregistered.clear()
       before = false
@@ -449,6 +637,7 @@ class RegistrationManager {
       releaseError = IllegalStateException("callback unregister")
     }
     @JvmStatic @Implementation fun listAudioDevicePorts(ports: ArrayList<*>): Int {
+      if (registering.get() == true) inject("after")
       if (fault && registering.get() == true) throw IllegalStateException("device enumeration after registration").also { sourceError = it }
       return 0
     }

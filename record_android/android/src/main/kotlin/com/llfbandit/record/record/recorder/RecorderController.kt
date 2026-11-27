@@ -7,6 +7,7 @@ import com.llfbandit.record.record.audio_manager.EnvironmentEvent
 import com.llfbandit.record.record.audio_manager.PolicyAction
 import com.llfbandit.record.record.model.AudioRouteChange
 import com.llfbandit.record.record.model.RecordConfig
+import com.llfbandit.record.record.model.atTakeBoundary
 import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordState
 import com.llfbandit.record.record.model.RecordStop
@@ -70,7 +71,7 @@ class RecorderController(
       s.busy = true
       var ready = false
       try {
-        s.acquired = engineFactory(config)
+        s.acquired = atTakeBoundary(true, "factory", true) { engineFactory(config) }
         if (s.terminal == null) environment.prepare(config) {
           if (s.pending != null && s.terminal == null) {
             ready = true
@@ -79,8 +80,7 @@ class RecorderController(
         }
       } catch (error: Throwable) {
         s.busy = false
-        endManaged(s, cause = error, phase = if (s.acquired == null) "factory" else "prepare",
-          exclusive = s.acquired == null)
+        endManaged(s, cause = error, phase = "prepare", exclusive = true)
         return
       }
       s.busy = false
@@ -122,7 +122,7 @@ class RecorderController(
       if (s.terminal == null) moveTo(s, RecordState.RECORD)
     } catch (error: Throwable) {
       s.busy = false
-      endManaged(s, cause = error, phase = "start")
+      endManaged(s, cause = error, phase = "start", exclusive = true)
       return
     }
     s.busy = false
@@ -165,8 +165,9 @@ class RecorderController(
       // After a route loss, capture goes back on the selected device if it returned, or on whatever is there now.
       val device = s.requestedDevice?.let { environment.findDevice(it) }
       s.engine.resume(device)
-    } catch (e: Exception) {
-      if (s.managedPath != null) return endManaged(s, cause = e, phase = "resume")
+    } catch (e: Throwable) {
+      if (s.managedPath != null) return endManaged(s, cause = e, phase = "resume", exclusive = true)
+      if (e !is Exception) throw e
       environment.release(s.config)
       return e
     }
@@ -199,6 +200,13 @@ class RecorderController(
 
   fun dispose() {
     endThenDispose(delete = false)
+  }
+
+  internal fun disposalError(cleanup: TakeFault): Throwable? {
+    val prior = session?.terminal
+    if (prior == null) return cleanup.result
+    prior.add("wrapper.dispose", true, cleanup)
+    return prior
   }
 
   /** Current and peak input level; the floor while nothing is being captured. */
@@ -272,7 +280,8 @@ class RecorderController(
   /** @return false when the engine did not pause; a failed pause ends the take. */
   private fun pauseEngine(s: Session): Boolean = try {
     s.engine.pause()
-  } catch (e: Exception) {
+  } catch (e: Throwable) {
+    if (s.managedPath == null && e !is Exception) throw e
     fail(s, e)
     if (s.managedPath != null) throw checkNotNull(s.terminal)
     sink.onError(e)
@@ -281,7 +290,7 @@ class RecorderController(
 
   private fun fail(s: Session, cause: Throwable) {
     if (s.managedPath != null) {
-      endManaged(s, cause = cause)
+      endManaged(s, cause = cause, exclusive = true)
       return
     }
     session = null
@@ -349,10 +358,12 @@ class RecorderController(
     outcome.attempt("environment.dispose") { environment.dispose() }
     s.settled = true
     s.busy = false
-    outcome.result?.let(sink::onError)
+    outcome.result?.let { fault -> outcome.attempt("error.notify") { sink.onError(fault) } }
     if (recorded) {
       val reason = if (outcome.result == null) StopReason.STOP else StopReason.ERROR
-      sink.onStopped(RecordStop(reason, s.managedPath.takeIf { s.keepPath && outcome.result == null }, outcome.result?.message))
+      outcome.attempt("stop.notify") {
+        sink.onStopped(RecordStop(reason, s.managedPath.takeIf { s.keepPath && outcome.result == null }, outcome.result?.message))
+      }
     }
     pending?.invoke(outcome.result)
     return outcome
@@ -383,6 +394,11 @@ class RecorderController(
   private fun moveTo(s: Session, state: RecordState) {
     if (s.state == state) return
     s.state = state
-    sink.onState(state)
+    try {
+      sink.onState(state)
+    } catch (error: Throwable) {
+      if (s.managedPath == null || s.busy) throw error
+      throw endManaged(s, cause = error, phase = "state.notify", exclusive = true)
+    }
   }
 }

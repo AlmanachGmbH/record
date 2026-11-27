@@ -4,9 +4,11 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.util.Log
 import com.llfbandit.record.record.model.RecordConfig
+import com.llfbandit.record.record.container.MuxerContainer
 import com.llfbandit.record.record.container.IContainerWriter
 import com.llfbandit.record.record.container.toByteArray
 import com.llfbandit.record.record.format.Format
+import com.llfbandit.record.record.model.atTakeBoundary
 import com.llfbandit.record.record.model.TakeFault
 import kotlin.math.min
 
@@ -48,14 +50,16 @@ class MediaCodecEncoder(
   private var started = false
 
   override fun startEncoding() {
-    val c = MediaCodec.createByCodecName(codecName)
+    val c = atTakeBoundary(config.managedFile, "codec.acquire", true) { MediaCodec.createByCodecName(codecName) }
     codec = c
     try {
       c.configure(mediaFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
       c.start()
       started = true
-      container = format.createWriter(mediaFormat, config.path, onChunk)
-    } catch (e: Exception) {
+      container = atTakeBoundary(config.managedFile, "writer.acquire", true) {
+        format.createWriter(mediaFormat, config.path, onChunk)
+      }
+    } catch (e: Throwable) {
       failed = true
       val faults = TakeFault()
       faults.attempt("codec.start", false) { throw e }
@@ -84,7 +88,7 @@ class MediaCodecEncoder(
       }
       drain(c)
       check(pendingBytes <= bytesPerSecond * MAX_PENDING_SECONDS + maxChunkBytes) { "Codec stopped taking input." }
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       failed = true
       throw e
     }
@@ -186,18 +190,26 @@ class MediaCodecEncoder(
 
   private fun write(c: MediaCodec, index: Int) {
     val container = checkNotNull(container)
-    if (info.size != 0) {
-      val out = c.getOutputBuffer(index)
-      if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-        container.onCsdBuffer(out?.toByteArray(info))
-        trySetupContainer()
-      } else if (out != null && containerSetup) {
-        container.writeSampleData(containerTrack, out, info)
-      } else {
-        check(!config.managedFile) { "Encoded sample could not be written to the managed file." }
+    try {
+      if (info.size != 0) {
+        val out = c.getOutputBuffer(index)
+        if ((info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+          container.onCsdBuffer(out?.toByteArray(info))
+          trySetupContainer()
+        } else if (out != null && containerSetup) {
+          container.writeSampleData(containerTrack, out, info)
+        } else {
+          check(!config.managedFile) { "Encoded sample could not be written to the managed file." }
+        }
       }
+    } catch (error: Throwable) {
+      if (!config.managedFile) throw error
+      val faults = TakeFault()
+      faults.add("capture", false, error)
+      faults.attempt("codec.buffer.release") { c.releaseOutputBuffer(index, false) }
+      throw faults
     }
-    c.releaseOutputBuffer(index, false)
+    atTakeBoundary(config.managedFile, "codec.buffer.release", true) { c.releaseOutputBuffer(index, false) }
   }
 
   private fun trySetupContainer() {
@@ -207,7 +219,8 @@ class MediaCodecEncoder(
     if (!container.isReadyForSetup(format)) return
 
     containerSetup = true
-    containerTrack = container.addTrack(format)
+    containerTrack = if (container is MuxerContainer) container.addTrack(format, config.managedFile)
+      else container.addTrack(format)
     container.start()
     Log.d(TAG, "Container setup done: $format")
   }

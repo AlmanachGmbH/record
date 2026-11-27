@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import android.os.Handler
 import android.util.Log
 import com.llfbandit.record.record.audio_manager.AudioEffectsManager
+import com.llfbandit.record.record.model.atTakeBoundary
 import com.llfbandit.record.record.model.TakeFault
 import com.llfbandit.record.record.model.RecordConfig
 import com.llfbandit.record.record.recorder.engine.DEFAULT_AMPLITUDE_DB
@@ -31,9 +32,9 @@ class PCMReader(
     private const val REBUILD_RETRY_DELAY_MS = 150L
   }
 
-  private val minBufferSize: Int = minBufferSize()
+  private val minBufferSize: Int = atTakeBoundary(config.managedFile, "reader.buffer", false) { minBufferSize() }
   // One chunk is what each read hands over.
-  private val buffer = PcmBuffer(chunkSize())
+  private val buffer = atTakeBoundary(config.managedFile, "reader.buffer", false) { PcmBuffer(chunkSize()) }
   // Samples of the current chunk read so far.
   private var filled = 0
   private val bufferSize = minBufferSize * 4
@@ -55,7 +56,7 @@ class PCMReader(
   override fun stop() {
     try {
       if (reader.recordingState == AudioRecord.RECORDSTATE_RECORDING) reader.stop()
-    } catch (error: Exception) {
+    } catch (error: Throwable) {
       if (!config.managedFile) throw error
       failedStop = reader
       throw TakeFault().apply { attempt("reader.stop") { throw error } }
@@ -91,7 +92,7 @@ class PCMReader(
   override val routedDevice: AudioDeviceInfo? get() = reader.routedDevice
 
   override fun watchRoute(handler: Handler, onChanged: () -> Unit) {
-    val listener = AudioRouting.OnRoutingChangedListener { onChanged() }
+    val listener = AudioRouting.OnRoutingChangedListener { source -> if (source === reader) onChanged() }
     routingListener = listener
     routingHandler = handler
     reader.addOnRoutingChangedListener(listener, handler)
@@ -142,12 +143,12 @@ class PCMReader(
       manager = AudioEffectsManager(record.audioSessionId)
       manager.apply(config)
       return manager
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       val faults = TakeFault()
-      faults.attempt("effects.apply", false) { throw e }
+      faults.add("effects.apply", false, e)
       faults.attempt("effects.release") { manager?.release() }
       faults.attempt("reader.release") { record.release() }
-      throw if (faults.failures.size == 1) e else faults
+      throw if (config.managedFile || faults.failures.size > 1) faults else e
     }
   }
 
@@ -175,8 +176,10 @@ class PCMReader(
         audioFormat,
         bufferSize
       )
-    } catch (e: IllegalArgumentException) {
-      throw Exception("Unable to instantiate PCM reader.", e)
+    } catch (e: Throwable) {
+      if (config.managedFile) throw TakeFault().apply { add("reader.acquire", true, e) }
+      if (e is IllegalArgumentException) throw Exception("Unable to instantiate PCM reader.", e)
+      throw e
     }
 
     try {
@@ -185,11 +188,11 @@ class PCMReader(
         Log.w(TAG, "Unable to set device: ${device.productName}")
       }
       return reader
-    } catch (e: Exception) {
+    } catch (e: Throwable) {
       val faults = TakeFault()
-      faults.attempt("reader.initialize", false) { throw e }
+      faults.add("reader.initialize", false, e)
       faults.attempt("reader.release") { reader.release() }
-      throw if (faults.failures.size == 1) e else faults
+      throw if (config.managedFile || faults.failures.size > 1) faults else e
     }
   }
 

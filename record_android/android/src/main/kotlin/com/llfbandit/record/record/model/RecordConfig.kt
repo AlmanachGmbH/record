@@ -185,14 +185,30 @@ internal class TakeFault(val path: String? = null) : Exception() {
   val result get() = takeIf { failures.isNotEmpty() }
   override val message get() = if (failures.isEmpty()) "Missing native failure attribution." else primary.error.message
 
+  fun add(phase: String, exclusive: Boolean, error: Throwable) {
+    if (error is TakeFault && error.failures.isNotEmpty()) {
+      if (error !== this) failures.addAll(error.failures)
+    } else {
+      val uncertain = exclusive || error is TakeFault || error is VirtualMachineError || error is ThreadDeath
+      failures.add(NativeFailure(phase, uncertain, error))
+    }
+  }
+
   fun attempt(phase: String, exclusive: Boolean = true, action: () -> Unit) {
     try {
       action()
-    } catch (fault: TakeFault) {
-      if (fault.failures.isEmpty()) failures.add(NativeFailure(phase, true, fault))
-      else if (fault !== this) failures.addAll(fault.failures)
     } catch (error: Throwable) {
-      failures.add(NativeFailure(phase, exclusive, error))
+      add(phase, exclusive, error)
     }
+  }
+}
+
+internal inline fun <T> atTakeBoundary(managed: Boolean, phase: String, exclusive: Boolean, action: () -> T): T {
+  if (!managed) return action()
+  try {
+    return action()
+  } catch (error: Throwable) {
+    if (error is TakeFault) throw error
+    throw TakeFault().apply { add(phase, exclusive, error) }
   }
 }

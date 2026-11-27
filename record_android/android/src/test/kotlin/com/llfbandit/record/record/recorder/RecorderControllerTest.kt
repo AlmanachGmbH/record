@@ -92,12 +92,20 @@ class RecorderControllerTest {
         if (mode == "factory") throw original
         e.apply { config = cfg }
       }, output)
-      if (mode == "prepare") fixture.prepareError = original
-      if (mode == "start" || mode == "content") e.startError = original
+      fun releasedFailure(): TakeFault {
+        val writer = java.io.FileOutputStream(cfg.path, true)
+        val fault = TakeFault()
+        fault.add("capture", false, original)
+        fault.attempt("writer.release") { writer.close() }
+        assertFalse(writer.fd.valid())
+        return fault
+      }
+      if (mode == "prepare") fixture.prepareError = releasedFailure()
+      if (mode == "start" || mode == "content") e.startProbe = { throw releasedFailure() }
       if (mode != "content") { fixture.releaseError = release; fixture.disposeError = later }
       val done = DoneProbe()
       c.start(cfg, done.done)
-      if (mode == "autonomous") c.onCaptureFailure(e, original)
+      if (mode == "autonomous") c.onCaptureFailure(e, releasedFailure())
       val evidence = assertThrows(TakeFault::class.java) { c.stop() }
       assertSame(original, evidence.failures.first().error)
       assertEquals(if (mode == "content") 1 else 3, evidence.failures.size)
@@ -221,6 +229,22 @@ class RecorderControllerTest {
       assertEquals(1, fixture.calls.count { it == "dispose" })
       assertEquals(1, output.errors.size)
     }
+  }
+
+  @Test
+  fun opaqueEngineStartIsUnconfirmedEvenAfterAnEmptyStop() {
+    val cfg = managedConfig(File.createTempFile("opaque", ".m4a"))
+    val cause = IllegalStateException("unobserved acquisition")
+    engine.startError = cause
+    val done = DoneProbe()
+    controller.start(cfg, done.done)
+    val fault = done.error as TakeFault
+    assertTrue(fault.primary.exclusive)
+    assertSame(cause, fault.primary.error)
+    assertSame(fault, assertThrows(TakeFault::class.java) { controller.stop() })
+    assertSame(fault, assertThrows(TakeFault::class.java) { controller.cancel() })
+    assertSame(fault, assertThrows(TakeFault::class.java) { controller.dispose() })
+    assertEquals(1, engine.calls.count { it == "stop" })
   }
 
   // --- start ---
@@ -964,6 +988,7 @@ private class FakeCaptureEngine : CaptureEngine {
   var config: RecordConfig? = null
   var effectiveConfig: RecordConfig? = null
   var startError: Exception? = null
+  var startProbe: (() -> Unit)? = null
   var stopError: Throwable? = null
   var stopThrows: Exception? = null
   var canPause = true
@@ -990,6 +1015,7 @@ private class FakeCaptureEngine : CaptureEngine {
 
   override fun start(): RecordConfig {
     calls += "start"
+    startProbe?.invoke()
     startError?.let { throw it }
     return effectiveConfig ?: checkNotNull(config)
   }

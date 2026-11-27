@@ -6,6 +6,9 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.AudioManager
 import android.os.Handler
+import android.os.HandlerThread
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadow.api.Shadow
 import android.os.Looper
 import androidx.test.core.app.ApplicationProvider
 import com.llfbandit.record.permission.PermissionManager
@@ -30,7 +33,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [33], shadows = [ProbeRecord::class, ProbeCaps::class, StereoRoute::class, RegistrationManager::class, WireCodec::class])
+@Config(sdk = [33], shadows = [ProbeRecord::class, ProbeCaps::class, StereoRoute::class, RegistrationManager::class, WireCodec::class, DispatcherPlatformProbe::class])
 class ManagedReleaseTransportTest {
   private val context = ApplicationProvider.getApplicationContext<Context>()
   private val codec = StandardMethodCodec.INSTANCE
@@ -46,9 +49,11 @@ class ManagedReleaseTransportTest {
   private var b = File.createTempFile("managed-B", ".m4a")
   private val a = File.createTempFile("committed-A", ".m4a").apply { writeText("A") }
 
+  private var channelFault: ((String, Boolean) -> Unit)? = null
   private val messenger = object : BinaryMessenger {
     override fun setMessageHandler(name: String, handler: BinaryMessenger.BinaryMessageHandler?) {
       if (handler == null) handlers.remove(name) else handlers[name] = handler
+      channelFault?.invoke(name, handler != null)
     }
     override fun send(name: String, message: ByteBuffer?) = send(name, message, null)
     override fun send(name: String, message: ByteBuffer?, callback: BinaryMessenger.BinaryReply?) {
@@ -300,6 +305,142 @@ class ManagedReleaseTransportTest {
     }
   }
 
+  @Test fun dispatcherAndPartialChannelConstructionRetireTheAcquiredThread() {
+    MethodChannel(messenger, main).setMethodCallHandler(transport)
+    for (case in scenarios("looper", "rollback", "partial", "detach", "rejected", "quit", "healthy")) {
+      mode = case
+      val probe = DispatcherPlatformProbe
+      probe.acquired = null
+      probe.callsToQuit = 0
+      probe.armed = case in listOf("looper", "rollback")
+      probe.rejectQuit = case == "rollback"
+      val detached = mutableListOf<String>()
+      channelFault = { name, installing ->
+        if (installing && name == RecorderWrapper.EVENTS_RECORD_CHANNEL + id && case in listOf("partial", "detach"))
+          throw LinkageError("partially installed second channel")
+        if (!installing) {
+          detached += name
+          if (case == "detach" && name == channel) throw IllegalStateException("state detach")
+        }
+      }
+      try {
+        val created = call("create")
+        val thread = checkNotNull(probe.acquired)
+        if (case in listOf("looper", "rollback", "partial", "detach")) {
+          assertEquals("record", (created as FlutterException).code)
+          val stack = created.details as String
+          val message = if (case in listOf("looper", "rollback")) "controlled failure after thread start"
+            else "partially installed second channel"
+          assertTrue(stack.contains(message))
+          if (case == "rollback") assertTrue(stack.contains("Suppressed: java.lang.IllegalStateException: Recorder dispatcher rejected retirement"))
+          if (case == "detach") assertTrue(stack.contains("Suppressed: java.lang.IllegalStateException: state detach"))
+          if (case in listOf("partial", "detach")) assertEquals(listOf(channel, RecorderWrapper.EVENTS_RECORD_CHANNEL + id), detached)
+          assertEquals(setOf(main), handlers.keys)
+          assertTrue(call("dispose") is FlutterException)
+        } else {
+          assertNull(created)
+          if (case == "rejected") {
+            thread.quitSafely()
+            thread.join(3000)
+            assertFalse(thread.isAlive)
+            assertTrue(call("isRecording") is FlutterException)
+            assertTrue(call("dispose") is FlutterException)
+          } else {
+            probe.rejectQuit = case == "quit"
+            val reply = call("dispose")
+            if (case == "quit") assertTrue(reply is FlutterException) else assertNull(reply)
+          }
+        }
+        if (!probe.rejectQuit) thread.join(3000)
+        assertEquals(probe.rejectQuit, thread.isAlive)
+        assertEquals(if (case == "rejected") 2 else 1, probe.callsToQuit)
+        println("$id thread=${thread.id} quit=${probe.callsToQuit} alive=${thread.isAlive} detached=$detached")
+      } finally {
+        probe.armed = false
+        probe.rejectQuit = false
+        probe.acquired?.let { if (it.isAlive) it.quitSafely(); it.join(3000); assertFalse(it.isAlive) }
+        channelFault = null
+      }
+    }
+  }
+
+  @Test fun failedRetirementKeepsManagedDisposalUnconfirmedAfterCaptureReleased() {
+    setup("managed-retirement")
+    WireCodec.withCsd = true
+    assertNull(call("start", args()))
+    assertEquals(b.absolutePath, call("stop"))
+    val thread = checkNotNull(DispatcherPlatformProbe.acquired)
+    DispatcherPlatformProbe.rejectQuit = true
+    try {
+      val result = error(call("dispose"), "managed_release_unconfirmed_v1", "dispatcher.quit")
+      assertTrue((result["stack"] as String).contains("RecorderDispatcher.quit"))
+      assertTrue(thread.isAlive)
+      assertEquals(ProbeRecord.acquiredHandles, ProbeRecord.releasedHandles)
+      assertTrue(b.exists())
+    } finally {
+      DispatcherPlatformProbe.rejectQuit = false
+      thread.quitSafely()
+      thread.join(3000)
+      assertFalse(thread.isAlive)
+    }
+  }
+
+  @Test fun activeRemovalConversionFaultSettlesItsOwnTakeAndCannotTouchTheNext() {
+    for (case in scenarios("current", "combined")) {
+      setup(case)
+      WireCodec.withCsd = true
+      val mic = testAudioDevice(71)
+      ProbeRecord.route = mic
+      assertNull(call("start", args()))
+      val old = RegistrationManager.registered.single()
+      val handler = field(wrapper(), "handler").get(wrapper()) as Handler
+      RegistrationManager.closeFault = case == "combined"
+      if (case == "combined") ProbeRecord.faults = setOf("release")
+      StereoRoute.badId = mic
+      try {
+        val observed = java.util.concurrent.FutureTask { old.onAudioDevicesRemoved(arrayOf(mic)) }
+        assertTrue(handler.post(observed))
+        observed.get(5, TimeUnit.SECONDS)
+        assertEquals(false, call("isRecording"))
+        val code = if (case == "current") "managed_take_failed_released_v1" else "managed_release_unconfirmed_v1"
+        val phase = if (case == "current") "capture" else "removal.detach"
+        val detail = error(call("stop"), code, phase)
+        val secondary = detail["secondary"] as List<*>
+        if (case == "combined") {
+          assertEquals(listOf("capture", "reader.release"), secondary.map { (it as Map<*, *>)["phase"] })
+          assertEquals(RegistrationManager.releaseError.stackTraceToString(), detail["stack"])
+        }
+        val source = if (case == "current") detail else secondary.first() as Map<*, *>
+        assertEquals(StereoRoute.idFailure.stackTraceToString(), source["stack"])
+        assertSame(ProbeRecord.acquiredHandles.single(), ProbeRecord.releaseAttempts.single())
+        assertEquals(if (case == "current") 1 else 0, ProbeRecord.releasedHandles.size)
+        assertSame(old, RegistrationManager.unregistered.single())
+        for (command in listOf("cancel", "dispose")) {
+          val result = call(command)
+          if (case == "combined") assertEquals(detail, error(result, code, phase)) else assertNull(result)
+        }
+        assertTrue(b.exists())
+        assertEquals("A", a.readText())
+        RegistrationManager.closeFault = false
+        val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (case == "combined") manager.unregisterAudioDeviceCallback(old)
+        StereoRoute.badId = null
+        setup("fresh-$case")
+        WireCodec.withCsd = true
+        assertNull(call("start", args()))
+        StereoRoute.badId = mic
+        old.onAudioDevicesRemoved(arrayOf(mic))
+        assertEquals(true, call("isRecording"))
+        assertTrue(ProbeRecord.releaseAttempts.isEmpty())
+        assertEquals(b.absolutePath, call("stop"))
+        assertNull(call("dispose"))
+      } finally {
+        StereoRoute.badId = null
+        RegistrationManager.closeFault = false
+      }
+    }
+  }
+
   @Test fun parserAndIdentityRejectUnsupportedAcquisition() {
     setup("parser")
     val original = args()
@@ -401,5 +542,36 @@ class WireCodec : ShadowMediaCodec() {
   companion object { var withCsd = false }
   @Implementation override fun getOutputFormat(): MediaFormat = super.getOutputFormat().apply {
     if (withCsd) setByteBuffer("csd-0", ByteBuffer.wrap(byteArrayOf(0x12, 0x08)))
+  }
+}
+
+@Implements(HandlerThread::class)
+class DispatcherPlatformProbe {
+  @RealObject lateinit var actual: HandlerThread
+  companion object {
+    var armed = false
+    var acquired: HandlerThread? = null
+    var callsToQuit = 0
+    var rejectQuit = false
+  }
+
+  @Implementation fun getLooper(): Looper? {
+    if (actual.name == "com.llfbandit.record" &&
+        Thread.currentThread().stackTrace.any { it.className == RecorderDispatcher::class.java.name && it.methodName == "<init>" }) {
+      acquired = actual
+      if (!armed) return Shadow.directlyOn<Looper?, HandlerThread>(actual, HandlerThread::class.java, "getLooper")
+      armed = false
+      check(actual.isAlive)
+      throw IllegalStateException("controlled failure after thread start")
+    }
+    return Shadow.directlyOn<Looper?, HandlerThread>(actual, HandlerThread::class.java, "getLooper")
+  }
+
+  @Implementation fun quitSafely(): Boolean {
+    if (actual === acquired) {
+      callsToQuit++
+      if (rejectQuit) return false
+    }
+    return Shadow.directlyOn<Boolean, HandlerThread>(actual, HandlerThread::class.java, "quitSafely")
   }
 }

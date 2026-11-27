@@ -1,5 +1,10 @@
 package com.llfbandit.record.record.encoder
 
+import org.robolectric.annotation.RealObject
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers.ClassParameter
+import android.view.Surface
+import android.media.MediaCrypto
 import android.media.MediaFormat
 import android.media.MediaCodec
 import android.media.MediaMuxer
@@ -110,6 +115,40 @@ class MediaCodecEncoderTest {
   }
 
   @Test
+  @Config(sdk = [33], shadows = [TransferCodec::class, TransferMuxer::class])
+  fun codecAndWriterOwnershipSurvivesErrorsAtEachTransfer() {
+    for (stage in listOf("codec.acquire", "codec.configure", "codec.start", "codec.pump",
+        "muxer.acquire", "muxer.track", "muxer.start")) {
+      for (link in listOf(false, true)) for (cleanupFails in listOf(false, true)) {
+        val cfg = managedConfig(File.createTempFile("codec-boundary", ".m4a"))
+        val format = Format.selectFormat(cfg.encoder)
+        val e = MediaCodecEncoder(cfg, format, format.getMediaFormat(cfg), {}, CODEC)
+        val cause = if (link) UnsatisfiedLinkError(stage) else IllegalStateException(stage)
+        val release = LinkageError("codec release")
+        TransferCodec.reset(emptyList())
+        TransferCodec.errors = if (cleanupFails) mapOf(stage to cause, "codec.release" to release) else mapOf(stage to cause)
+        val error = runCatching {
+          e.startEncoding()
+          e.encode(ByteArray(32))
+        }.exceptionOrNull()
+        val outcome = TakeFault()
+        if (error != null) outcome.add("capture", false, error)
+        outcome.attempt("encoder.release") { e.stopEncoding()?.let { throw it } }
+        assertTrue("$stage evidence: ${outcome.failures}", outcome.failures.any { it.error === cause })
+        val opaque = stage in listOf("codec.acquire", "muxer.acquire")
+        assertEquals(opaque || cleanupFails, outcome.primary.exclusive)
+        if (cleanupFails && stage != "codec.acquire") assertTrue(outcome.failures.any { it.error === release })
+        assertEquals(if (stage == "codec.acquire") emptyList() else TransferCodec.acquired, TransferCodec.released)
+        assertEquals(if (stage in listOf("muxer.track", "muxer.start")) TransferMuxer.acquired else emptyList(), TransferMuxer.released)
+        assertTrue(cfg.path!!.let(::File).exists())
+        val attempts = TransferCodec.observed.toList()
+        assertNull(e.stopEncoding())
+        assertEquals(attempts, TransferCodec.observed)
+      }
+    }
+  }
+
+  @Test
   @Config(sdk = [33], shadows = [FaultCodec::class, FaultMuxer::class])
   fun `EOS and every acquired codec and muxer stage retain independent outcomes`() {
     val stages = listOf("codec.stop", "codec.release", "muxer.stop", "muxer.release")
@@ -165,4 +204,72 @@ class FaultCodec : ShadowMediaCodec() {
 class FaultMuxer : ShadowMediaMuxer() {
   @Implementation fun stop() { FaultCodec.stage("muxer.stop") }
   @Implementation fun release() { FaultCodec.stage("muxer.release") }
+}
+
+@Implements(MediaCodec::class)
+class TransferCodec : ShadowMediaCodec() {
+  @RealObject lateinit var actual: MediaCodec
+  companion object {
+    val acquired = mutableListOf<MediaCodec>()
+    val released = mutableListOf<MediaCodec>()
+    var errors = emptyMap<String, Throwable>()
+    val observed = mutableListOf<String>()
+    fun reset(stages: List<String>) {
+      errors = stages.associateWith { IllegalStateException(it) }
+      observed.clear()
+      acquired.clear()
+      released.clear()
+      TransferMuxer.acquired.clear()
+      TransferMuxer.released.clear()
+    }
+    fun stage(name: String) { observed += name; errors[name]?.let { throw it } }
+  }
+  @Implementation override fun __constructor__(name: String, isType: Boolean, encoder: Boolean) {
+    acquired += actual
+    errors["codec.acquire"]?.let { throw it }
+    super.__constructor__(name, isType, encoder)
+  }
+  @Implementation fun configure(format: MediaFormat, surface: Surface?, crypto: MediaCrypto?, flags: Int) {
+    errors["codec.configure"]?.let { throw it }
+    Shadow.directlyOn<Any?, MediaCodec>(actual, MediaCodec::class.java, "configure",
+      ClassParameter.from(MediaFormat::class.java, format),
+      ClassParameter.from(Surface::class.java, surface),
+      ClassParameter.from(MediaCrypto::class.java, crypto),
+      ClassParameter.from(Int::class.javaPrimitiveType, flags))
+  }
+  @Implementation override fun getOutputFormat(): MediaFormat = super.getOutputFormat().apply {
+    setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(byteArrayOf(0x12, 0x08)))
+  }
+  @Implementation override fun native_start() {
+    if ("codec.start" in errors) stage("codec.start") else super.native_start()
+  }
+  @Implementation override fun native_dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int =
+    errors["codec.pump"]?.let { throw it } ?: super.native_dequeueOutputBuffer(info, timeoutUs)
+  @Implementation fun stop() { stage("codec.stop") }
+  @Implementation fun release() { released += actual; stage("codec.release") }
+}
+
+@Implements(MediaMuxer::class)
+class TransferMuxer : ShadowMediaMuxer() {
+  @RealObject lateinit var actual: MediaMuxer
+  companion object {
+    val acquired = mutableListOf<MediaMuxer>()
+    val released = mutableListOf<MediaMuxer>()
+  }
+  @Implementation override fun __constructor__(path: String, format: Int) {
+    acquired += actual
+    TransferCodec.errors["muxer.acquire"]?.let { throw it }
+    super.__constructor__(path, format)
+  }
+  @Implementation fun addTrack(format: MediaFormat): Int {
+    TransferCodec.errors["muxer.track"]?.let { throw it }
+    return Shadow.directlyOn<Int, MediaMuxer>(actual, MediaMuxer::class.java, "addTrack",
+      ClassParameter.from(MediaFormat::class.java, format))
+  }
+  @Implementation fun start() {
+    TransferCodec.errors["muxer.start"]?.let { throw it }
+    Shadow.directlyOn<Any?, MediaMuxer>(actual, MediaMuxer::class.java, "start")
+  }
+  @Implementation fun stop() { TransferCodec.stage("muxer.stop") }
+  @Implementation fun release() { released += actual; TransferCodec.stage("muxer.release") }
 }

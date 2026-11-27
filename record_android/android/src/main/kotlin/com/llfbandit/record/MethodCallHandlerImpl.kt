@@ -115,10 +115,11 @@ class MethodCallHandlerImpl(
 
     try {
       recorders[recorderId] = RecorderWrapper(appContext, recorderId, messenger)
-      result.success(null)
-    } catch (e: Exception) {
-      result.error("record", "Cannot create recorder.", e.message)
+    } catch (error: Throwable) {
+      result.error("record", "Cannot create recorder.", error.stackTraceToString())
+      return
     }
+    result.success(null)
   }
 
   private fun disposeRecorder(recorder: RecorderWrapper, recorderId: String, result: MethodChannel.Result?) {

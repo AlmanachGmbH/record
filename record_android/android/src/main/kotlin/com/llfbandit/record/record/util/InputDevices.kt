@@ -34,22 +34,36 @@ object InputDevices {
     context: Context,
     handler: Handler,
     onRemoved: (deviceIds: List<Int>) -> Unit,
+  ): AutoCloseable = watchRemovals(context, handler, onRemoved) { throw it }
+
+  internal fun watchRemovals(
+    context: Context,
+    handler: Handler,
+    onRemoved: (List<Int>) -> Unit,
+    onError: (Throwable) -> Unit,
   ): AutoCloseable {
     val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     val callback = object : AudioDeviceCallback() {
       override fun onAudioDevicesRemoved(removedDevices: Array<AudioDeviceInfo>) {
-        onRemoved(filterSources(removedDevices.asList()).map { it.id })
+        val ids = try {
+          filterSources(removedDevices.asList()).map { it.id }
+        } catch (error: Throwable) {
+          onError(error)
+          return
+        }
+        onRemoved(ids)
       }
     }
+    val subscription = AutoCloseable { audioManager.unregisterAudioDeviceCallback(callback) }
     try {
       audioManager.registerAudioDeviceCallback(callback, handler)
-    } catch (error: Exception) {
+    } catch (error: Throwable) {
       val outcome = TakeFault()
       outcome.attempt("removal.register", false) { throw error }
       outcome.attempt("removal.rollback") { audioManager.unregisterAudioDeviceCallback(callback) }
       throw outcome
     }
-    return AutoCloseable { audioManager.unregisterAudioDeviceCallback(callback) }
+    return subscription
   }
 
   /** The device Android records from when none is selected. */

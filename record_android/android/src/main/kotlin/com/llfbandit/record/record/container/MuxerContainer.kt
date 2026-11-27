@@ -3,6 +3,7 @@ package com.llfbandit.record.record.container
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import com.llfbandit.record.record.model.atTakeBoundary
 import com.llfbandit.record.record.model.TakeFault
 import java.nio.ByteBuffer
 
@@ -42,18 +43,22 @@ class MuxerContainer(
     mMuxer?.stop()
   }
 
-  override fun addTrack(mediaFormat: MediaFormat): Int {
+  override fun addTrack(mediaFormat: MediaFormat): Int = addTrack(mediaFormat, false)
+
+  internal fun addTrack(mediaFormat: MediaFormat, managed: Boolean): Int {
     if (mStarted || mStopped) return -1
 
     if (mMuxer == null) {
-      mMuxer = MediaMuxer(path, containerFormat)
+      mMuxer = atTakeBoundary(managed, "muxer.acquire", true) { MediaMuxer(path, containerFormat) }
     }
 
     if (requiresCodecSpecificDataInFormat && !mediaFormat.containsKey("csd-0")) {
       mPendingCsd?.let { mediaFormat.setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
     }
 
-    return mMuxer!!.addTrack(mediaFormat)
+    val track = mMuxer!!.addTrack(mediaFormat)
+    check(!managed || track >= 0) { "Managed muxer rejected its track." }
+    return track
   }
 
   override fun writeSampleData(
