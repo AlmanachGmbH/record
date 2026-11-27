@@ -36,13 +36,20 @@ void main() {
     test('different instances use distinct recorder IDs', () async {
       final recorderCreatedId = fake.lastCreatedId;
       expect(recorderCreatedId, isNotNull);
+      expect(recorder.recorderId, recorderCreatedId);
       final recorder2 = AudioRecorder();
+      final immediateId = recorder2.recorderId;
+      expect(immediateId, isNot(recorder.recorderId));
       await pump();
 
       expect(fake.lastCreatedId, isNotNull);
       expect(fake.lastCreatedId, isNot(recorderCreatedId));
+      expect(fake.lastCreatedId, immediateId);
+      await recorder2.isRecording();
+      expect(recorder2.recorderId, immediateId);
 
       await recorder2.dispose();
+      expect(recorder2.recorderId, immediateId);
     });
   });
 }

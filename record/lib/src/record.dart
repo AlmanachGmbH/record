@@ -18,6 +18,9 @@ typedef _SafeCall<T> = Future<T> Function(Future<T> Function() fn);
 class AudioRecorder with _AmplitudeMixin, _StateMixin, _StreamMixin {
   final String _recorderId;
 
+  /// Unique identifier of this recorder instance.
+  String get recorderId => _recorderId;
+
   // Semaphore to ensure sequential calls to platform.
   final _semaphore = Semaphore();
 
